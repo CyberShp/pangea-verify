@@ -149,7 +149,7 @@ export async function startGatewaySession({
   resolvedTopology,
   transcriptPath,
   gatewayConfigPath = '',
-  maxCalls = 60,
+  maxCalls = null,
   initialPhase = 'probe_readonly',
   actorPhaseLabel = 'worker',
   signal = null,
@@ -161,6 +161,7 @@ export async function startGatewaySession({
   if (!transcriptPath) throw new Error('transcriptPath 不能为空')
   await mkdir(path.dirname(transcriptPath), { recursive: true })
 
+  const effectiveMaxCalls = Number.isInteger(maxCalls) && maxCalls > 0 ? maxCalls : null
   const ssh = new SshTransport(resolvedTopology)
   const httpTransport = new HttpTransport(resolvedTopology)
   const validCommandIds = new Set()
@@ -386,7 +387,7 @@ export async function startGatewaySession({
           session_id: sessionId,
           phase,
           calls_used: callsUsed,
-          max_calls: maxCalls,
+          max_calls: effectiveMaxCalls,
           registered_cleanups_count: registeredCleanups.length,
           nodes: Object.fromEntries(Object.entries(resolvedTopology.nodes).map(([id, n]) => [id, {
             role: n.role,
@@ -443,8 +444,8 @@ export async function startGatewaySession({
       }
 
       if (['/exec', '/bg-start', '/interactive', '/http'].includes(route)) {
-        if (callsUsed >= maxCalls) {
-          return respond(429, { error: `已达到单次会话网关调用上限（${maxCalls} 次），请立即基于已有真实证据收口` })
+        if (effectiveMaxCalls !== null && callsUsed >= effectiveMaxCalls) {
+          return respond(429, { error: `已达到单次会话网关调用上限（${effectiveMaxCalls} 次），请立即基于已有真实证据收口` })
         }
         callsUsed += 1
         await onStateChange?.({ phase, callsUsed, registeredCleanups: [...registeredCleanups] })
@@ -662,15 +663,16 @@ export async function startGatewaySession({
   }
 }
 
-export function buildVerificationPrompt({ inputPath, outputPath, cliPath = CLI_PATH, configPath, maxGatewayCalls = 40 }) {
+export function buildVerificationPrompt({ inputPath, outputPath, cliPath = CLI_PATH, configPath, maxGatewayCalls = null }) {
   const cli = `node "${posixPath(cliPath)}"`
   const cfgFlag = `--config "${posixPath(configPath)}"`
+  const callCapSuffix = Number.isInteger(maxGatewayCalls) && maxGatewayCalls > 0 ? `（总调用上限 ${maxGatewayCalls} 次）` : ''
   return [
     '你正在执行 pangea-verify 多节点真机核验任务。所有远端 SSH 与管理面 REST 操作必须通过受控网关 CLI 执行，严禁尝试直连或读取凭据。',
     `任务输入 JSON：${posixPath(inputPath)}（含多节点拓扑角色与白名单、Stage-0 基线、待核验目标及已匹配的 Knowledge Pack 原子能力目录）。`,
     `最终结果 JSON 写入路径：${posixPath(outputPath)}。`,
     '',
-    `网关物理阀门纪律（总调用上限 ${maxGatewayCalls} 次）：`,
+    `网关物理阀门纪律${callCapSuffix}：`,
     '1. 会话初始处于 PROBE_READONLY（物理只读锁）阶段，仅允许执行只读探活（SSH 查询命令、HTTP GET）。',
     '2. 在执行任何状态变更、发包激励、挂桩或白名单网卡/块设备操作前，必须先调用 register-cleanup 登记对偶恢复命令，网关才会解锁进入 ARMED 阶段：',
     `   ${cli} register-cleanup ${cfgFlag} --target <node_id> --cmd "<恢复命令>" --desc "<说明>"`,
@@ -935,10 +937,9 @@ export class VerificationHarness {
     const scratchDirectory = path.join(dir, 'scratch')
     await mkdir(scratchDirectory, { recursive: true })
 
-    const dynamicBudget = Math.min(120, Math.max(30, 14 + normalizedTargets.length * 8))
     const effectiveMaxCalls = Number.isInteger(maxCallsInput) && maxCallsInput > 0
       ? maxCallsInput
-      : (this.maxGatewayCalls ?? dynamicBudget)
+      : this.maxGatewayCalls
 
     const record = {
       schema_version: 1,

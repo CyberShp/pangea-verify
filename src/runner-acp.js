@@ -60,7 +60,7 @@ export async function buildBatchKnowledgeContext({ packDir, targets = [], topolo
 export function createAcpWorkerAdapter({
   launchSession,
   maxRepairTurns = 1,
-  hardDurationMs = 20 * 60 * 1000,
+  hardDurationMs = null,
 } = {}) {
   if (typeof launchSession !== 'function') {
     throw new Error('createAcpWorkerAdapter 需要提供 launchSession(context) 函数')
@@ -73,12 +73,18 @@ export function createAcpWorkerAdapter({
 
     try {
       session = await launchSession({ ...context, prompt })
-      const deadline = new Promise((_, reject) => {
-        hardTimer = setTimeout(() => reject(new Error(`真机核验超过总时长上限（${Math.round(hardDurationMs / 1000)}s），已终止`)), hardDurationMs)
-      })
-      deadline.catch(() => {})
+      const hasHardLimit = Number.isFinite(hardDurationMs) && hardDurationMs > 0
+      const deadline = hasHardLimit
+        ? new Promise((_, reject) => {
+            hardTimer = setTimeout(() => reject(new Error(`真机核验超过总时长上限（${Math.round(hardDurationMs / 1000)}s），已终止`)), hardDurationMs)
+          })
+        : null
+      deadline?.catch(() => {})
+      const awaitWithDeadline = promise => deadline
+        ? Promise.race([Promise.resolve(promise), deadline])
+        : Promise.resolve(promise)
 
-      await Promise.race([Promise.resolve(session.result), deadline])
+      await awaitWithDeadline(session.result)
       signal?.throwIfAborted?.()
 
       const readOutputJson = async () => {
@@ -100,7 +106,7 @@ export function createAcpWorkerAdapter({
           `宿主对 ${posixPath(outputPath)} 的确定性证据校验未通过：${checked.error}`,
           '请保留已完成的真实核验事实，仅修正上述字段错误（确保 evidence_command_ids 均来自宿主网关实际返回的 command_id，打桩模式未命中不得判 confirmed/excluded），覆写结果文件后立即结束。',
         ].join('\n')
-        await Promise.race([Promise.resolve(session.continuePrompt(repairPrompt)), deadline])
+        await awaitWithDeadline(session.continuePrompt(repairPrompt))
         signal?.throwIfAborted?.()
         parsed = await readOutputJson()
         checked = validateOutput(parsed)

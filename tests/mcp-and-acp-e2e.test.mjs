@@ -276,6 +276,8 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
           })
           return await r.json()
         }
+        const gwStatus = await callGw('/status', {})
+        assert.equal(gwStatus.max_calls, null)
         await callGw('/register-cleanup', { target: 'host_0', command: 'ip link set ens9f1 up', description: 'restore ens9f1' })
         const execOut = await callGw('/exec', { target: 'host_0', command: 'ip link set ens9f1 down' })
 
@@ -328,6 +330,7 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
     })
 
     assert.equal(record.status, 'completed')
+    assert.equal(record.max_gateway_calls, null)
     assert.equal(repairTurnCount, 1)
     assert.equal(record.draft_verdicts[0].verdict, 'excluded')
     // Verify ACP worker automatically received the promoted card AND white-box CLI hints from code-maps
