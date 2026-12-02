@@ -111,7 +111,11 @@ async function main() {
       ...(flags['timeout-ms'] ? { timeout_ms: Number(flags['timeout-ms']) } : {}),
     }, cfg)
   } else if (command === 'register-cleanup') {
-    if (flags.kind === 'http') {
+    const itemsPayload = await readJsonFlag(flags, 'items-file', 'items')
+    if (itemsPayload !== undefined) {
+      const items = Array.isArray(itemsPayload) ? itemsPayload : itemsPayload?.items
+      result = await callGateway('/register-cleanup', { items }, cfg)
+    } else if (flags.kind === 'http') {
       const jsonPayload = await readJsonFlag(flags, 'json-file', 'json')
       result = await callGateway('/register-cleanup', {
         kind: 'http',

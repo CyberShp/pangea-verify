@@ -27,10 +27,17 @@ const HARD_BLOCK_RULES = [
 ]
 
 const REBOOT_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:reboot|poweroff|halt|shutdown|systemctl\s+(?:reboot|poweroff|halt|kexec))\b/i
-const IP_LINK_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:link|l)\s+set\s+(?:dev\s+)?([A-Za-z0-9._:@-]+)\s+[^\n;&|]*\b(down|up)\b/gi
-const IFCONFIG_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ifconfig\s+([A-Za-z0-9._:@-]+)\s+[^\n;&|]*\b(down|up)\b/gi
-const IFDOWN_UP_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(ifdown|ifup)\s+([A-Za-z0-9._:@-]+)\b/gi
-const IP_ADDR_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:addr|address|a)\s+(?:add|del|flush)\b[^\n;&|]*\bdev\s+([A-Za-z0-9._:@-]+)\b/gi
+const IP_LINK_SET_DEV_FIRST_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:-[0-9a-zA-Z]+\s+)*(?:link|l)\s+set\s+(?:dev\s+)?(?!(?:up|down)\b)([A-Za-z0-9._:@-]+)\b/gi
+const IP_LINK_SET_DEV_ATTR_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:-[0-9a-zA-Z]+\s+)*(?:link|l)\s+set\b[^\n;&|]*\bdev\s+([A-Za-z0-9._:@-]+)\b/gi
+const IFCONFIG_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ifconfig\s+([A-Za-z0-9._:@-]+)\s+(?:[^\n;&|]*\b(?:down|up|del|add|netmask|mtu)\b|[0-9a-fA-F:./]+)/gi
+const IFDOWN_UP_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:ifdown|ifup)\s+([A-Za-z0-9._:@-]+)\b/gi
+const IP_ADDR_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:-[0-9a-zA-Z]+\s+)*(?:addr|address|a)\s+(?:add|del|change|replace|flush)\b[^\n;&|]*\bdev\s+([A-Za-z0-9._:@-]+)\b/gi
+const NMCLI_DEV_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?nmcli\s+(?:dev|device)\s+(?:disconnect|down|delete|modify)\s+([A-Za-z0-9._:@-]+)\b/gi
+const ETHTOOL_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ethtool\s+(?:-r|--reset|-s|-L|-G|-K)\s+([A-Za-z0-9._:@-]+)\b/g
+const TC_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?tc\s+(?:qdisc|class|filter)\s+(?:add|change|replace|del)\b[^\n;&|]*\bdev\s+([A-Za-z0-9._:@-]+)\b/gi
+
+const MGMT_IP_TRAFFIC_OR_FAULT_RE = /(?:^|\s|\()(?:sudo\s+)?(?:nvme\s+(?:connect|connect-all|discover)\b|iscsiadm\b|(?:iperf3?|netperf|hping3|sockperf|qperf)\b|ping6?\b[^\n;&|]*(?:\s-[A-Za-z]*f\b|\s-i\s*0(?:\.0+)?\b)|(?:iptables|ip6tables|nft)\b[^\n;&|]*\b(?:DROP|REJECT|drop|reject)\b)/i
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '0.0.0.0', 'localhost'])
 
 const DD_OF_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?dd\b[^\n;&|]*\bof=([^\s;&|)'"]+)/gi
 const DISK_WIPE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:mkfs(?:\.[a-z0-9_]+)?|wipefs|blkdiscard)\b([^\n;&|]*)/gi
@@ -69,8 +76,66 @@ function normalizeNicName(raw) {
   return String(raw || '').trim().replace(/@.*$/, '')
 }
 
-function checkProtectedBoundaries(text, node) {
-  const mgmtNics = new Set(node?.protected?.mgmt_nics || [])
+function escapeRegex(value) {
+  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function extractMutatedNics(text) {
+  const regexes = [
+    IP_LINK_SET_DEV_FIRST_RE,
+    IP_LINK_SET_DEV_ATTR_RE,
+    IFCONFIG_MUTATE_RE,
+    IFDOWN_UP_RE,
+    IP_ADDR_MUTATE_RE,
+    NMCLI_DEV_MUTATE_RE,
+    ETHTOOL_MUTATE_RE,
+    TC_MUTATE_RE,
+  ]
+  const found = []
+  for (const re of regexes) {
+    for (const m of text.matchAll(re)) {
+      const nic = normalizeNicName(m[1])
+      if (nic) found.push(nic)
+    }
+  }
+  return [...new Set(found)]
+}
+
+function collectAllMgmtIps(node, topology) {
+  const out = []
+  const add = raw => {
+    const ip = String(raw || '').trim()
+    if (ip && !out.includes(ip)) out.push(ip)
+  }
+  const addFromNode = n => {
+    if (!n) return
+    for (const ip of n.protected?.mgmt_ips || []) add(ip)
+    add(n.ssh?.ip)
+    add(n.http?.hostname)
+  }
+  addFromNode(node)
+  for (const n of Object.values(topology?.nodes || {})) {
+    addFromNode(n)
+  }
+  return out
+}
+
+function matchesIpAddrOrRouteMutate(text, escapedIp) {
+  return new RegExp(
+    `\\bip\\s+(?:-[0-9a-zA-Z]+\\s+)*(?:addr|address|a|route)\\s+(?:del|flush|change|replace)\\b[^\\n;&|]*(?<![0-9A-Za-z.:])${escapedIp}(?![0-9A-Za-z.])`,
+    'i',
+  ).test(text)
+}
+
+function checkProtectedBoundaries(text, node, topology) {
+  const mgmtNics = new Set((node?.protected?.mgmt_nics || []).map(normalizeNicName).filter(Boolean))
+  const dataNics = new Set((node?.test_resources?.data_nics || []).map(normalizeNicName).filter(Boolean))
+  const inUseNics = new Set(
+    (node?.protected?.in_use_nics || [])
+      .map(normalizeNicName)
+      .filter(nic => nic && !dataNics.has(nic)),
+  )
+  const dataIps = new Set((node?.test_resources?.data_ips || []).map(v => String(v || '').trim()).filter(Boolean))
   const bootDisks = new Set(node?.protected?.boot_disks || [])
 
   if (REBOOT_RE.test(text)) {
@@ -83,15 +148,7 @@ function checkProtectedBoundaries(text, node) {
     }
   }
 
-  const nicChecks = [
-    ...text.matchAll(IP_LINK_MUTATE_RE),
-    ...text.matchAll(IFCONFIG_MUTATE_RE),
-    ...text.matchAll(IP_ADDR_MUTATE_RE),
-  ].map(m => normalizeNicName(m[1]))
-  for (const m of text.matchAll(IFDOWN_UP_RE)) {
-    nicChecks.push(normalizeNicName(m[2]))
-  }
-
+  const nicChecks = extractMutatedNics(text)
   for (const nic of nicChecks) {
     if (mgmtNics.has(nic)) {
       return {
@@ -100,14 +157,48 @@ function checkProtectedBoundaries(text, node) {
         reason: `禁止操作受保护的管理网口「${nic}」（位于 protected.mgmt_nics）`,
       }
     }
+    if (inUseNics.has(nic)) {
+      return {
+        blocked: true,
+        code: 'PROTECTED_IN_USE_INTERFACE',
+        reason: `禁止中断或修改已有在用 IP 的非测试网口「${nic}」（请仅操作 test_resources.data_nics 中的专用测试业务口，若无可用测试口请判 blocked）`,
+      }
+    }
   }
 
-  for (const ip of node?.protected?.mgmt_ips || []) {
-    if (ip && new RegExp(`\\bip\\s+(?:addr|address|a|route)\\s+(?:del|flush)\\b[^\\n;&|]*\\b${ip.replace(/\./g, '\\.')}\\b`, 'i').test(text)) {
+  const allMgmtIps = collectAllMgmtIps(node, topology)
+  const clauses = text.split(/[;&|\n]+/)
+  for (const ip of allMgmtIps) {
+    const escapedIp = escapeRegex(ip)
+    if (matchesIpAddrOrRouteMutate(text, escapedIp)) {
       return {
         blocked: true,
         code: 'PROTECTED_MGMT_IP',
         reason: `禁止删除或清空受保护管理面 IP「${ip}」`,
+      }
+    }
+    if (!LOOPBACK_HOSTS.has(ip.toLowerCase())) {
+      const ipBoundaryRe = new RegExp(`(?<![0-9A-Za-z.:])${escapedIp}(?![0-9A-Za-z.])`, 'i')
+      for (const clause of clauses) {
+        if (MGMT_IP_TRAFFIC_OR_FAULT_RE.test(clause) && ipBoundaryRe.test(clause)) {
+          return {
+            blocked: true,
+            code: 'PROTECTED_MGMT_IP',
+            reason: `禁止将管理口 IP「${ip}」用于业务建链、挂载、打流或故障注入（管理口严禁跑业务；请改用 test_resources.data_ips 中的专用测试业务 IP，若缺少隔离测试业务口请判 blocked）`,
+          }
+        }
+      }
+    }
+  }
+
+  for (const rawIp of node?.protected?.in_use_ips || []) {
+    const ip = String(rawIp || '').trim()
+    if (!ip || dataIps.has(ip)) continue
+    if (matchesIpAddrOrRouteMutate(text, escapeRegex(ip))) {
+      return {
+        blocked: true,
+        code: 'PROTECTED_EXISTING_IP',
+        reason: `禁止删除或篡改设备上已有的非测试在用 IP「${ip}」`,
       }
     }
   }
@@ -135,7 +226,7 @@ function checkProtectedBoundaries(text, node) {
   return { blocked: false, code: 'OK', reason: '' }
 }
 
-export function evaluateCommandSafety(command, { phase = 'armed', node = null } = {}) {
+export function evaluateCommandSafety(command, { phase = 'armed', node = null, topology = null } = {}) {
   const text = String(command ?? '')
   for (const rule of HARD_BLOCK_RULES) {
     if (rule.pattern.test(text)) {
@@ -143,13 +234,14 @@ export function evaluateCommandSafety(command, { phase = 'armed', node = null } 
     }
   }
 
-  const protectedCheck = checkProtectedBoundaries(text, node)
+  const protectedCheck = checkProtectedBoundaries(text, node, topology)
   if (protectedCheck.blocked) {
     return protectedCheck
   }
 
   if (phase === 'probe_readonly') {
-    const hasNicMutate = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:ip\s+(?:link|l)\s+set\s+(?:dev\s+)?\S+\s+[^\n;&|]*\b(?:down|up)\b|ifconfig\s+\S+\s+[^\n;&|]*\b(?:down|up)\b|(?:ifdown|ifup)\s+\S+\b|ip\s+(?:addr|address|a)\s+(?:add|del|flush)\b)/i.test(text)
+    const hasNicMutate = extractMutatedNics(text).length > 0
+      || /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:-[0-9a-zA-Z]+\s+)*(?:addr|address|a|route)\s+(?:add|del|change|replace|flush)\b/i.test(text)
     if (hasNicMutate) {
       return {
         blocked: true,

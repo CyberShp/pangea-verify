@@ -28,8 +28,10 @@ export {
   LIVE_VERDICT_VALUES,
   VerificationHarness,
   buildPidLookupCommand,
+  buildStage0ProbeCommand,
   buildVerificationPrompt,
   hasPositiveHitCount,
+  parseStage0Snapshot,
   startGatewaySession,
   validateVerificationResult,
 } from './harness.js'

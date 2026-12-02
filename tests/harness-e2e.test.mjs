@@ -11,6 +11,7 @@ import ssh2 from 'ssh2'
 import {
   TopologyStore,
   VerificationHarness,
+  buildVerificationPrompt,
 } from '../src/index.js'
 
 const { Server: SshServer } = ssh2
@@ -64,11 +65,12 @@ async function startMockSshNode({ password, allowTcpForward = false, onExec, onS
         session.on('pty', acceptPty => { acceptPty?.() })
         session.on('exec', (acceptExec, _rejectExec, info) => {
           const stream = acceptExec()
-          const result = onExec ? onExec(info.command) : { code: 0, stdout: 'OK\n', stderr: '' }
-          if (result.stdout) stream.write(result.stdout)
-          if (result.stderr) stream.stderr.write(result.stderr)
-          stream.exit(result.code ?? 0)
-          stream.end()
+          void Promise.resolve(onExec ? onExec(info.command) : { code: 0, stdout: 'OK\n', stderr: '' }).then(result => {
+            if (result.stdout) stream.write(result.stdout)
+            if (result.stderr) stream.stderr.write(result.stderr)
+            stream.exit(result.code ?? 0)
+            stream.end()
+          })
         })
         session.on('shell', acceptShell => {
           const stream = acceptShell()
@@ -316,6 +318,231 @@ test('VerificationHarness runs multi-node SSH (with jump_via tunnel) + controlle
   } finally {
     await new Promise(resolve => apiServer.close(() => resolve()))
     await Promise.all([ctrlSsh.close(), hostSsh.close(), jumpSsh.close()])
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('VerificationHarness runs parallel Stage-0 snapshot preflight, single-exec multi-marker check, live runtime protection, and batch register-cleanup', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-fast-e2e-'))
+  const execLog = { host: [], ctrlA: [], ctrlB: [] }
+  let inFlightPreflights = 0
+  let maxConcurrentPreflights = 0
+
+  const trackPreflight = async snapshotBody => {
+    inFlightPreflights += 1
+    if (inFlightPreflights > maxConcurrentPreflights) maxConcurrentPreflights = inFlightPreflights
+    await new Promise(resolve => setTimeout(resolve, 80))
+    inFlightPreflights -= 1
+    return {
+      code: 0,
+      stdout: `PANGEA_PREFLIGHT_OK\n---PANGEA_SNAP_BEGIN---\n${snapshotBody}\n---PANGEA_SNAP_END---\n`,
+    }
+  }
+
+  const hostSsh = await startMockSshNode({
+    password: 'host-pw',
+    onExec: async cmd => {
+      execLog.host.push(cmd)
+      if (cmd.includes('PANGEA_PREFLIGHT_OK')) {
+        return await trackPreflight([
+          'SSH_CONN:10.10.0.1 50001 10.10.1.11 22',
+          'DEF_DEV:eno1',
+          'ADDR:eno1 inet 10.10.1.11/24',
+          'ADDR:ens2f0 inet 192.168.100.11/24',
+          'ADDR:eth_prod inet 172.25.0.88/24',
+          'LINK:eno1 UP',
+          'LINK:ens2f0 UP',
+          'LINK:eth_prod UP',
+          'LINK:eth9 DOWN',
+          'TOOLS:ip ethtool tc nvme dd ',
+        ].join('\n'))
+      }
+      return { code: 0, stdout: `host-ran:${cmd}\n` }
+    },
+  })
+
+  const ctrlASsh = await startMockSshNode({
+    password: 'ctrl-a-pw',
+    onExec: async cmd => {
+      execLog.ctrlA.push(cmd)
+      if (cmd.includes('PANGEA_PREFLIGHT_OK')) {
+        return await trackPreflight([
+          'SSH_CONN:10.10.0.1 50002 172.16.0.101 22',
+          'DEF_DEV:mgmt0',
+          'ADDR:mgmt0 inet 172.16.0.101/24',
+          'ADDR:port_p0 inet 192.168.100.101/24',
+          'LINK:mgmt0 UP',
+          'LINK:port_p0 UP',
+          'TOOLS:ip ethtool ',
+        ].join('\n'))
+      }
+      if (cmd.includes('pidof')) return { code: 0, stdout: '7777\n' }
+      if (cmd.includes('grep -aFq --')) {
+        const lines = []
+        for (const m of ['M1', 'M2', 'M3', 'M_MISSING']) {
+          if (!cmd.includes(`'${m}'`)) continue
+          lines.push(m === 'M_MISSING' ? `MISS:${m}` : `OK:${m}`)
+        }
+        return { code: 0, stdout: `${lines.join('\n')}\n` }
+      }
+      return { code: 0, stdout: `ctrlA-ran:${cmd}\n` }
+    },
+  })
+
+  const ctrlBSsh = await startMockSshNode({
+    password: 'ctrl-b-pw',
+    onExec: async cmd => {
+      execLog.ctrlB.push(cmd)
+      if (cmd.includes('PANGEA_PREFLIGHT_OK')) {
+        return await trackPreflight([
+          'SSH_CONN:10.10.0.1 50003 172.16.0.102 22',
+          'DEF_DEV:mgmt0',
+          'ADDR:mgmt0 inet 172.16.0.102/24',
+          'LINK:mgmt0 UP',
+          'TOOLS:ip ',
+        ].join('\n'))
+      }
+      return { code: 0, stdout: `ctrlB-ran:${cmd}\n` }
+    },
+  })
+
+  try {
+    const promptSample = buildVerificationPrompt({
+      inputPath: '/tmp/in.json',
+      outputPath: '/tmp/out.json',
+      configPath: '/tmp/gw.json',
+      maxGatewayCalls: 40,
+    })
+    assert.match(promptSample, /--items-file/)
+    assert.match(promptSample, /preflight\.snapshots/)
+    assert.match(promptSample, /--cmd-file/)
+
+    const store = new TopologyStore(path.join(tempDir, 'topos.json'), { platform: 'linux' })
+    await store.save({
+      id: 'lab-fast-01',
+      name: 'Fast 3-Node Lab',
+      nodes: {
+        host_0: {
+          role: 'host',
+          ssh: { ip: '127.0.0.1', port: hostSsh.port, username: 'root', auth_kind: 'password', password: 'host-pw' },
+          protected: {}, // auto-detected from Stage-0 snapshot
+          test_resources: { data_nics: ['ens2f0'], data_ips: ['192.168.100.11'] },
+        },
+        ctrl_a: {
+          role: 'controller',
+          ssh: { ip: '127.0.0.1', port: ctrlASsh.port, username: 'root', auth_kind: 'password', password: 'ctrl-a-pw', default_process: 'san_tgt' },
+          protected: { mgmt_ips: ['172.16.0.101'] },
+          test_resources: { data_nics: ['port_p0'], data_ips: ['192.168.100.101'], processes: ['san_tgt'] },
+        },
+        ctrl_b: {
+          role: 'controller',
+          ssh: { ip: '127.0.0.1', port: ctrlBSsh.port, username: 'root', auth_kind: 'password', password: 'ctrl-b-pw' },
+          protected: { mgmt_ips: ['172.16.0.102'] },
+        },
+      },
+    })
+
+    const harness = new VerificationHarness({ topologies: store })
+    const dataRoot = path.join(tempDir, 'data')
+
+    const record = await harness.runTask({
+      dataRoot,
+      mode: 'fault_injection',
+      topology_id: 'lab-fast-01',
+      target_node: 'ctrl_a',
+      target_binary: '/opt/san/bin/san_tgt',
+      marker_strings: ['M1', 'M2', 'M3'],
+      points: [{ id: 'INJ-FAST' }],
+      targets: [{ target_key: 'CASE-FAST-01', title: '多桩点并发预检与隔离验证', kind: 'case' }],
+      runWorker: async ({ record: liveRec, cliPath, gatewayConfigPath, scratchDirectory }) => {
+        // Verify parallel SSH preflight happened concurrently & preserved node order
+        assert.equal(maxConcurrentPreflights >= 2, true)
+        const sshTargets = liveRec.preflight.checks.filter(c => c.kind === 'ssh').map(c => c.target)
+        assert.deepEqual(sshTargets, ['host_0', 'ctrl_a', 'ctrl_b'])
+        assert.deepEqual(liveRec.preflight.snapshots.host_0.mgmt_nics, ['eno1'])
+        assert.deepEqual(liveRec.preflight.snapshots.host_0.unlisted_in_use_nics, ['eth_prod'])
+
+        // Verify 3 markers only issued 1 single grep SSH command on ctrl_a
+        const grepExecs = execLog.ctrlA.filter(c => c.includes('grep -aFq --'))
+        assert.equal(grepExecs.length, 1)
+        const markerChecks = liveRec.preflight.checks.filter(c => c.kind === 'marker')
+        assert.equal(markerChecks.length, 3)
+        assert.equal(new Set(markerChecks.map(c => c.command_id)).size, 1)
+
+        // Atomic batch register-cleanup: if one item targets auto-detected mgmt NIC eno1, 0 items are added
+        const badBatchFile = path.join(scratchDirectory, 'bad-cleanups.json')
+        await writeFile(badBatchFile, JSON.stringify([
+          { target: 'host_0', command: 'ip link set ens2f0 up', description: 'ok item' },
+          { target: 'host_0', command: 'ip link set eno1 up', description: 'blocked mgmt nic' },
+        ]), 'utf8')
+        const badBatchRes = await runCli(cliPath, ['register-cleanup', '--config', gatewayConfigPath, '--items-file', badBatchFile])
+        assert.equal(badBatchRes.ok, false)
+        const stStillRo = JSON.parse((await runCli(cliPath, ['status', '--config', gatewayConfigPath])).stdout)
+        assert.equal(stStillRo.phase, 'probe_readonly')
+        assert.equal(stStillRo.registered_cleanups_count, 0)
+
+        // Valid batch register-cleanup unlocks ARMED in a single CLI call
+        const goodBatchFile = path.join(scratchDirectory, 'good-cleanups.json')
+        await writeFile(goodBatchFile, JSON.stringify([
+          { target: 'host_0', command: 'ip link set ens2f0 up', description: 'restore ens2f0' },
+          { target: 'ctrl_a', command: 'rm -f /dev/shm/inj_fast', description: 'remove inject flag' },
+        ]), 'utf8')
+        const goodBatchRes = JSON.parse((await runCli(cliPath, ['register-cleanup', '--config', gatewayConfigPath, '--items-file', goodBatchFile])).stdout)
+        assert.equal(goodBatchRes.ok, true)
+        assert.equal(goodBatchRes.phase, 'armed')
+        assert.equal(goodBatchRes.added, 2)
+        assert.equal(goodBatchRes.count, 2)
+
+        // Live runtime protection blocks unlisted in-use NIC (eth_prod) and cross-node mgmt IP (172.16.0.101)
+        const blkInUse = await runCli(cliPath, ['exec', '--config', gatewayConfigPath, '--target', 'host_0', '--cmd', 'ip link set eth_prod down'])
+        assert.equal(blkInUse.ok, false)
+        assert.match(blkInUse.stderr, /PROTECTED_IN_USE_INTERFACE/)
+
+        const blkCrossMgmt = await runCli(cliPath, ['exec', '--config', gatewayConfigPath, '--target', 'host_0', '--cmd', 'nvme connect -t tcp -a 172.16.0.101 -s 4420 -n nqn.test'])
+        assert.equal(blkCrossMgmt.ok, false)
+        assert.match(blkCrossMgmt.stderr, /PROTECTED_MGMT_IP/)
+
+        // Dedicated data_ips (192.168.100.101) and data_nics (ens2f0) succeed
+        const okBiz = JSON.parse((await runCli(cliPath, ['exec', '--config', gatewayConfigPath, '--target', 'host_0', '--cmd', 'nvme connect -t tcp -a 192.168.100.101 -s 4420 -n nqn.test'])).stdout)
+        assert.equal(okBiz.success, true)
+
+        return {
+          summary: '并发预检与隔离保护验证通过',
+          items: [{
+            target_key: 'CASE-FAST-01',
+            verdict: 'excluded',
+            hits: 'INJ-FAST=1',
+            evidence_command_ids: [okBiz.command_id],
+            observed_behavior: '业务口正常建链，管理面与在用非测试口受控拦截',
+            cleanup_verified: true,
+          }],
+        }
+      },
+    })
+
+    assert.equal(record.status, 'completed')
+    assert.equal(record.cleanup.status, 'ok')
+    assert.equal(record.cleanup.steps.length, 2)
+    assert.equal(record.cleanup.steps[0].target, 'ctrl_a')
+    assert.equal(record.cleanup.steps[1].target, 'host_0')
+
+    // Also verify missing marker in multi-marker batch reports missing_markers cleanly in 1 grep exec
+    execLog.ctrlA.length = 0
+    const blockedRec = await harness.runTask({
+      dataRoot,
+      mode: 'fault_injection',
+      topology_id: 'lab-fast-01',
+      target_node: 'ctrl_a',
+      target_binary: '/opt/san/bin/san_tgt',
+      marker_strings: ['M1', 'M_MISSING', 'M3'],
+      targets: [{ target_key: 'CASE-MISS-01', title: '缺失标记预检阻断', kind: 'case' }],
+      runWorker: async () => { throw new Error('should not enter worker when marker is missing') },
+    })
+    assert.equal(blockedRec.status, 'blocked')
+    assert.deepEqual(blockedRec.preflight.missing_markers, ['M_MISSING'])
+    assert.equal(execLog.ctrlA.filter(c => c.includes('grep -aFq --')).length, 1)
+  } finally {
+    await Promise.all([hostSsh.close(), ctrlASsh.close(), ctrlBSsh.close()])
     await rm(tempDir, { recursive: true, force: true })
   }
 })
