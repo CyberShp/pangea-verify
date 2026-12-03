@@ -167,12 +167,146 @@ export function validateCapabilityCard(rawCard, { topology = null } = {}) {
       required_roles: requiredRoles,
       side_effect: sideEffect,
       ...(cleanText(rawCard.version_match) ? { version_match: cleanText(rawCard.version_match) } : {}),
+      ...(cleanStringList(rawCard.topology_tags).length ? { topology_tags: cleanStringList(rawCard.topology_tags) } : {}),
+      ...(cleanText(rawCard.environment_scope) ? { environment_scope: cleanText(rawCard.environment_scope) } : {}),
       parameters: cleanStringList(rawCard.parameters),
       precheck,
       execute,
       verify_effect: verifyEffect,
       cleanup,
       ...(cleanText(rawCard.notes) ? { notes: cleanText(rawCard.notes) } : {}),
+    },
+  }
+}
+
+const REF_ID_RE = /^[a-z0-9][a-z0-9._-]*$/
+const SECRET_LITERAL_RE = /(?:-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|(?:\bpassword|\bpasswd|\bsecret_key|\bapi_key)\s*[:=]\s*(?!\$\{|<)[^\s,;'"`]{3,}|\bsshpass\s+-p\s*(?!\$\{|<)['"]?[^\s'"]+)/i
+const DESTRUCTIVE_BOOT_DISK_RE = /\b(?:dd|mkfs(?:\.[a-z0-9]+)?|wipefs|fdisk|parted)\b[^\n;&|]*\/dev\/(?:sda\d*|vda\d*|hda\d*|xvda\d*)\b/i
+const IPV4_LITERAL_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g
+const MAX_REFERENCE_ENTRIES = 500
+
+function isNonLocalIpv4(ip) {
+  return !ip.startsWith('127.') && ip !== '0.0.0.0' && ip !== '255.255.255.255'
+}
+
+function redactIpv4InText(text, warnings, rowLabel) {
+  const value = String(text ?? '')
+  let changed = false
+  const redacted = value.replace(IPV4_LITERAL_RE, match => {
+    if (!isNonLocalIpv4(match)) return match
+    changed = true
+    return '<IP_PLACEHOLDER>'
+  })
+  if (changed && warnings) {
+    warnings.push(`${rowLabel} 中的字面 IPv4 已自动脱敏为 <IP_PLACEHOLDER>`)
+  }
+  return redacted
+}
+
+export function validateCommandReference(rawRef, { sanitizeIps = true } = {}) {
+  if (!rawRef || typeof rawRef !== 'object' || Array.isArray(rawRef)) {
+    return { ok: false, error: '操作命令参考表必须是 JSON 对象' }
+  }
+  const id = cleanText(rawRef.id)
+  if (!REF_ID_RE.test(id)) {
+    return { ok: false, error: `无效的参考表 id「${id}」（须使用小写字母、数字、点、连字符或下划线）` }
+  }
+  const title = cleanText(rawRef.title)
+  if (!title) {
+    return { ok: false, error: '操作命令参考表必填 title' }
+  }
+  const rawEntries = Array.isArray(rawRef.entries) ? rawRef.entries : []
+  if (rawEntries.length === 0) {
+    return { ok: false, error: '操作命令参考表必须包含至少一条非空记录' }
+  }
+  if (rawEntries.length > MAX_REFERENCE_ENTRIES) {
+    return { ok: false, error: `单张操作命令参考表最多支持 ${MAX_REFERENCE_ENTRIES} 条记录（当前 ${rawEntries.length} 条）` }
+  }
+
+  const warnings = []
+  const entries = []
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const item = rawEntries[i]
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue
+    const rowLabel = `${cleanText(item.sheet) || 'Sheet1'} 第 ${item.row_index ?? (i + 1)} 行`
+    const extraRaw = item.extra && typeof item.extra === 'object' && !Array.isArray(item.extra) ? item.extra : {}
+    const fieldsToInspect = [
+      cleanText(item.scenario),
+      cleanText(item.command),
+      cleanText(item.target_hint),
+      cleanText(item.precondition),
+      cleanText(item.expected),
+      cleanText(item.cleanup),
+      cleanText(item.notes),
+      ...Object.values(extraRaw).map(cleanText),
+    ].filter(Boolean)
+    if (fieldsToInspect.length === 0) continue
+
+    const combined = fieldsToInspect.join('\n')
+    if (SECRET_LITERAL_RE.test(combined)) {
+      return { ok: false, code: 'REFERENCE_SECRET_LITERAL', error: `${rowLabel} 包含明文密码或私钥字面量，禁止入库，请脱敏后重试` }
+    }
+    if (DESTRUCTIVE_BOOT_DISK_RE.test(combined)) {
+      return { ok: false, code: 'REFERENCE_BOOT_DISK_LITERAL', error: `${rowLabel} 包含针对系统首盘（/dev/sda 等）的破坏性命令，禁止入库` }
+    }
+
+    const maybeRedact = text => {
+      const cleaned = cleanText(text)
+      if (!cleaned) return ''
+      if (sanitizeIps) return redactIpv4InText(cleaned, warnings, rowLabel)
+      const ips = [...cleaned.matchAll(IPV4_LITERAL_RE)].map(m => m[0]).filter(isNonLocalIpv4)
+      if (ips.length) warnings.push(`${rowLabel} 包含字面 IP（${[...new Set(ips)].join(', ')}），执行前须核对当前环境目标 IP`)
+      return cleaned
+    }
+
+    const extra = {}
+    for (const [k, v] of Object.entries(extraRaw)) {
+      const ck = cleanText(k)
+      const cv = maybeRedact(v)
+      if (ck && cv) extra[ck] = cv
+    }
+
+    entries.push({
+      row_index: Number.isInteger(item.row_index) ? item.row_index : (i + 1),
+      sheet: cleanText(item.sheet) || 'Sheet1',
+      scenario: maybeRedact(item.scenario),
+      command: maybeRedact(item.command),
+      target_hint: cleanText(item.target_hint),
+      precondition: maybeRedact(item.precondition),
+      expected: maybeRedact(item.expected),
+      cleanup: maybeRedact(item.cleanup),
+      topology_tags: cleanStringList(item.topology_tags),
+      notes: maybeRedact(item.notes),
+      ...(Object.keys(extra).length ? { extra } : {}),
+    })
+  }
+
+  if (entries.length === 0) {
+    return { ok: false, error: '操作命令参考表未包含有效非空行' }
+  }
+
+  const sheets = cleanStringList(rawRef.sheets).length
+    ? cleanStringList(rawRef.sheets)
+    : [...new Set(entries.map(e => e.sheet).filter(Boolean))]
+  const topologyTags = cleanStringList(rawRef.topology_tags)
+  const environmentScope = cleanText(rawRef.environment_scope)
+
+  return {
+    ok: true,
+    value: {
+      schema_version: 1,
+      id,
+      kind: 'command_reference',
+      status: 'reference',
+      title,
+      source_filename: cleanText(rawRef.source_filename),
+      ...(topologyTags.length ? { topology_tags: topologyTags } : {}),
+      ...(environmentScope ? { environment_scope: environmentScope } : {}),
+      sheets,
+      entry_count: entries.length,
+      entries,
+      ...(cleanText(rawRef.notes) ? { notes: cleanText(rawRef.notes) } : {}),
+      ...(warnings.length ? { warnings: [...new Set(warnings)].slice(0, 30) } : {}),
     },
   }
 }
@@ -198,11 +332,17 @@ export class KnowledgePack {
     return path.join(this.root, 'feedback', `${cardId}.jsonl`)
   }
 
+  referencePath(refId) {
+    if (!REF_ID_RE.test(refId || '')) throw new Error(`无效的参考表 id：${refId}`)
+    return path.join(this.root, 'references', `${refId}.json`)
+  }
+
   async ensureLayout() {
     await Promise.all([
       mkdir(path.join(this.root, 'cards', 'drafts'), { recursive: true }),
       mkdir(path.join(this.root, 'cards', 'verified'), { recursive: true }),
       mkdir(path.join(this.root, 'cards', 'attested'), { recursive: true }),
+      mkdir(path.join(this.root, 'references'), { recursive: true }),
       mkdir(path.join(this.root, 'topo-adapters'), { recursive: true }),
       mkdir(path.join(this.root, 'code-maps'), { recursive: true }),
       mkdir(path.join(this.root, 'feedback'), { recursive: true }),
@@ -238,12 +378,32 @@ export class KnowledgePack {
     return out
   }
 
+  async readCommandReferences() {
+    const dir = path.join(this.root, 'references')
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch (error) {
+      if (error?.code === 'ENOENT') return []
+      throw error
+    }
+    const out = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      try {
+        out.push(JSON.parse(await readFile(path.join(dir, entry.name), 'utf8')))
+      } catch {}
+    }
+    return out.sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')))
+  }
+
   async rebuildCatalog() {
     await this.ensureLayout()
-    const [verified, attested, drafts] = await Promise.all([
+    const [verified, attested, drafts, refs] = await Promise.all([
       this.readTierCards('verified'),
       this.readTierCards('attested'),
       this.readTierCards('drafts'),
+      this.readCommandReferences(),
     ])
     const summaryMap = new Map()
     // Precedence: verified > attested > draft
@@ -260,13 +420,31 @@ export class KnowledgePack {
         side_effect: card.side_effect,
         status: card.status,
         ...(card.version_match ? { version_match: card.version_match } : {}),
+        ...(Array.isArray(card.topology_tags) && card.topology_tags.length ? { topology_tags: card.topology_tags } : {}),
+        ...(card.environment_scope ? { environment_scope: card.environment_scope } : {}),
         mismatch_count: mismatchCount,
       })
     }
+    const references = refs
+      .filter(ref => ref?.id)
+      .map(ref => ({
+        id: ref.id,
+        title: ref.title || ref.id,
+        status: 'reference',
+        source_filename: ref.source_filename || '',
+        ...(Array.isArray(ref.topology_tags) && ref.topology_tags.length ? { topology_tags: ref.topology_tags } : {}),
+        ...(ref.environment_scope ? { environment_scope: ref.environment_scope } : {}),
+        sheets: Array.isArray(ref.sheets) ? ref.sheets : [],
+        entry_count: Number.isInteger(ref.entry_count) ? ref.entry_count : (Array.isArray(ref.entries) ? ref.entries.length : 0),
+        ...(Array.isArray(ref.warnings) && ref.warnings.length ? { warning_count: ref.warnings.length } : {}),
+        ...(ref.updated_at ? { updated_at: ref.updated_at } : {}),
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id))
     const catalog = {
       version: 1,
       updated_at: new Date().toISOString(),
       cards: [...summaryMap.values()].sort((a, b) => a.id.localeCompare(b.id)),
+      references,
     }
     await writeAtomicJson(this.catalogPath(), catalog)
     return catalog
@@ -281,28 +459,133 @@ export class KnowledgePack {
       else throw error
     }
     const cards = Array.isArray(catalog.cards) ? catalog.cards : []
+    const references = Array.isArray(catalog.references) ? catalog.references : []
     return {
       ...catalog,
       cards: includeDrafts ? cards : cards.filter(c => c.status === 'verified' || c.status === 'human_attested'),
+      references,
     }
   }
 
-  async queryCatalog({ domain = '', sourceModule = '', role = '', keyword = '', includeDrafts = false } = {}) {
+  async queryCatalog({ domain = '', sourceModule = '', role = '', topologyTag = '', keyword = '', includeDrafts = false } = {}) {
     const catalog = await this.readCatalog({ includeDrafts })
     const kw = cleanText(keyword).toLowerCase()
     const dom = cleanText(domain).toLowerCase()
     const mod = cleanText(sourceModule).toLowerCase()
     const r = cleanText(role)
+    const tag = cleanText(topologyTag).toLowerCase()
     return catalog.cards.filter(card => {
       if (dom && String(card.domain || '').toLowerCase() !== dom) return false
       if (r && !(card.required_roles || []).includes(r)) return false
+      if (tag && !(card.topology_tags || []).some(t => t.toLowerCase() === tag)) return false
       if (mod && !(card.source_modules || []).some(m => m.toLowerCase().includes(mod) || mod.includes(m.toLowerCase()))) return false
       if (kw) {
-        const hay = `${card.id} ${card.title} ${card.domain} ${card.intent} ${(card.source_modules || []).join(' ')}`.toLowerCase()
+        const hay = `${card.id} ${card.title} ${card.domain} ${card.intent} ${(card.source_modules || []).join(' ')} ${(card.topology_tags || []).join(' ')} ${card.environment_scope || ''}`.toLowerCase()
         if (!hay.includes(kw)) return false
       }
       return true
     })
+  }
+
+  async saveCommandReference(rawRef, { sanitizeIps = true } = {}) {
+    await this.ensureLayout()
+    const checked = validateCommandReference(rawRef, { sanitizeIps })
+    if (!checked.ok) {
+      const err = new Error(checked.error)
+      err.code = checked.code || 'INVALID_COMMAND_REFERENCE'
+      throw err
+    }
+    const record = {
+      ...checked.value,
+      updated_at: new Date().toISOString(),
+    }
+    await writeAtomicJson(this.referencePath(record.id), record)
+    await this.rebuildCatalog()
+    return record
+  }
+
+  async getCommandReference(refId) {
+    try {
+      return JSON.parse(await readFile(this.referencePath(refId), 'utf8'))
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null
+      throw error
+    }
+  }
+
+  async deleteCommandReference(refId) {
+    const file = this.referencePath(refId)
+    let removed = false
+    try {
+      await unlink(file)
+      removed = true
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+    if (removed) await this.rebuildCatalog()
+    return { deleted: removed, id: refId }
+  }
+
+  async queryCommandReferences({ keywords = [], topologyTags = [], limit = 25 } = {}) {
+    const refs = await this.readCommandReferences()
+    if (!refs.length) return { sheets: [], matched_entries: [] }
+    const tokens = [...new Set(
+      (Array.isArray(keywords) ? keywords : [keywords])
+        .flatMap(item => String(item ?? '').toLowerCase().split(/[\s,，、;；/|()（）[\]【】:：]+/))
+        .map(t => t.trim())
+        .filter(t => t.length >= 2),
+    )]
+    const envTags = new Set(
+      (Array.isArray(topologyTags) ? topologyTags : [])
+        .map(t => cleanText(t).toLowerCase())
+        .filter(Boolean),
+    )
+
+    const sheets = refs.map(ref => ({
+      id: ref.id,
+      title: ref.title,
+      source_filename: ref.source_filename || '',
+      ...(Array.isArray(ref.topology_tags) && ref.topology_tags.length ? { topology_tags: ref.topology_tags } : {}),
+      ...(ref.environment_scope ? { environment_scope: ref.environment_scope } : {}),
+      entry_count: ref.entry_count ?? (ref.entries?.length || 0),
+      path: this.referencePath(ref.id),
+    }))
+
+    const scored = []
+    for (const ref of refs) {
+      const sheetTags = (ref.topology_tags || []).map(t => t.toLowerCase())
+      const sheetTagBoost = envTags.size > 0 && sheetTags.some(t => envTags.has(t)) ? 5 : 0
+      const sheetHay = `${ref.title || ''} ${ref.environment_scope || ''} ${sheetTags.join(' ')}`.toLowerCase()
+      for (const entry of ref.entries || []) {
+        const entryTags = (entry.topology_tags || []).map(t => t.toLowerCase())
+        const entryTagBoost = envTags.size > 0 && entryTags.some(t => envTags.has(t)) ? 5 : 0
+        const extraText = entry.extra ? Object.entries(entry.extra).map(([k, v]) => `${k} ${v}`).join(' ') : ''
+        const hay = `${sheetHay} ${entry.sheet || ''} ${entry.scenario || ''} ${entry.command || ''} ${entry.target_hint || ''} ${entry.precondition || ''} ${entry.expected || ''} ${entry.notes || ''} ${entryTags.join(' ')} ${extraText}`.toLowerCase()
+        let score = sheetTagBoost + entryTagBoost
+        for (const tok of tokens) {
+          if (hay.includes(tok)) score += 2
+        }
+        scored.push({
+          score,
+          ref_id: ref.id,
+          ref_title: ref.title,
+          ...(ref.environment_scope ? { environment_scope: ref.environment_scope } : {}),
+          topology_tags: [...new Set([...(ref.topology_tags || []), ...(entry.topology_tags || [])])],
+          entry,
+        })
+      }
+    }
+
+    scored.sort((a, b) => b.score - a.score || a.ref_id.localeCompare(b.ref_id) || (a.entry.row_index - b.entry.row_index))
+    const maxItems = Math.max(1, Math.min(Number(limit) || 25, 50))
+    const matched = scored.slice(0, maxItems).map(item => ({
+      ref_id: item.ref_id,
+      ref_title: item.ref_title,
+      ...(item.topology_tags.length ? { topology_tags: item.topology_tags } : {}),
+      ...(item.environment_scope ? { environment_scope: item.environment_scope } : {}),
+      ...item.entry,
+    }))
+    return { sheets, matched_entries: matched }
   }
 
   async getCard(cardId, { allowDraft = false, preferDraft = false } = {}) {
@@ -553,6 +836,12 @@ export class KnowledgePack {
     await checkDirFiles('topo-adapters', '.mjs', ADAPTER_ID_RE)
     await checkDirFiles('code-maps', '.json', /^[A-Za-z0-9._-]+$/, async (full, rel) => {
       try { JSON.parse(await readFile(full, 'utf8')) } catch { errors.push(`code-map JSON 损坏：${rel}`) }
+    })
+    await checkDirFiles('references', '.json', REF_ID_RE, async (full, rel) => {
+      let ref
+      try { ref = JSON.parse(await readFile(full, 'utf8')) } catch { errors.push(`操作命令参考表 JSON 损坏：${rel}`); return }
+      const checked = validateCommandReference(ref, { sanitizeIps: false })
+      if (!checked.ok) errors.push(`操作命令参考表「${rel}」校验失败：${checked.error}`)
     })
     await checkDirFiles('feedback', '.jsonl', CARD_ID_RE, async (full, rel) => {
       const raw = await readFile(full, 'utf8')

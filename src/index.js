@@ -40,8 +40,15 @@ export {
   KnowledgePack,
   checkCardDeBinding,
   validateCapabilityCard,
+  validateCommandReference,
   validateFormalCardStamp,
 } from './knowledge.js'
+
+export {
+  parseDelimitedTable,
+  parseSpreadsheetInput,
+  parseXlsxBuffer,
+} from './spreadsheet.js'
 
 export {
   runGatewayDaemon,

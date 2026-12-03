@@ -16,6 +16,7 @@
     "./transport-http": "./src/transport-http.js",
     "./harness": "./src/harness.js",
     "./knowledge": "./src/knowledge.js",
+    "./spreadsheet": "./src/spreadsheet.js",
     "./code-index": "./src/code-index.js",
     "./runner-acp": "./src/runner-acp.js",
     "./mcp-server": "./src/mcp-server.js",
@@ -38,7 +39,7 @@
     "ssh2": "^1.17.0"
   },
   "scripts": {
-    "check": "node --check bin/cli.mjs && node --check scripts/pack-skill.mjs && node --check src/index.js && node --check src/credentials.js && node --check src/topology.js && node --check src/safety-policy.js && node --check src/transport-ssh.js && node --check src/transport-http.js && node --check src/harness.js && node --check src/knowledge.js && node --check src/code-index.js && node --check src/runner-acp.js && node --check src/mcp-server.js && node --check src/session-daemon.js",
+    "check": "node --check bin/cli.mjs && node --check scripts/pack-skill.mjs && node --check src/index.js && node --check src/credentials.js && node --check src/topology.js && node --check src/safety-policy.js && node --check src/transport-ssh.js && node --check src/transport-http.js && node --check src/harness.js && node --check src/knowledge.js && node --check src/spreadsheet.js && node --check src/code-index.js && node --check src/runner-acp.js && node --check src/mcp-server.js && node --check src/session-daemon.js",
     "pack:skill": "node scripts/pack-skill.mjs",
     "test": "npm run check && node --test tests/*.test.mjs"
   }

@@ -20,7 +20,23 @@ function collectSourcePathsFromTargets(targets = []) {
   return [...new Set(paths)]
 }
 
-export async function buildBatchKnowledgeContext({ packDir, targets = [], topology = null } = {}) {
+function collectKeywordsFromContext(targets = [], environmentHints = null) {
+  const parts = []
+  for (const target of targets || []) {
+    if (!target || typeof target !== 'object') continue
+    for (const field of ['target_key', 'title', 'trigger', 'external_observation', 'exclusion_condition']) {
+      if (typeof target[field] === 'string' && target[field].trim()) parts.push(target[field].trim())
+    }
+  }
+  if (environmentHints && typeof environmentHints === 'object') {
+    for (const field of ['name', 'notes', 'service_topology', 'stimulus_playbook']) {
+      if (typeof environmentHints[field] === 'string' && environmentHints[field].trim()) parts.push(environmentHints[field].trim())
+    }
+  }
+  return parts
+}
+
+export async function buildBatchKnowledgeContext({ packDir, targets = [], topology = null, environmentHints = null } = {}) {
   if (!packDir) return null
   const pack = new KnowledgePack(packDir)
   // Gate 4: Batch execution strictly consumes verified/human_attested cards only (never drafts)
@@ -45,13 +61,23 @@ export async function buildBatchKnowledgeContext({ packDir, targets = [], topolo
     cards.push(summary)
   }
 
+  const envTags = [
+    ...(Array.isArray(topology?.vars?.topology_tags) ? topology.vars.topology_tags : []),
+    ...(typeof topology?.vars?.topology_tags === 'string' ? topology.vars.topology_tags.split(/[,，、;\s]+/) : []),
+    ...(Array.isArray(environmentHints?.topology_tags) ? environmentHints.topology_tags : []),
+  ].map(v => String(v || '').trim()).filter(Boolean)
+  const keywords = collectKeywordsFromContext(targets, environmentHints)
+  const refQuery = await pack.queryCommandReferences({ keywords, topologyTags: envTags, limit: 25 })
+
   const sourcePaths = collectSourcePathsFromTargets(targets)
   const codeCliHints = await lookupCodeCliHints(packDir, sourcePaths)
 
   return {
     pack_root: pack.root,
-    read_only_batch_policy: '只允许读取 verified/human_attested 能力卡；如遇参数失效，请将失配信息写入结果的 card_feedback 字段，严禁跑批中途改写正式卡片。',
+    read_only_batch_policy: '只允许只读消费 verified/human_attested 正式能力卡与 reference 操作命令参考表；严禁跑批中途改写知识包文件。',
+    applicability_policy: '每张能力卡和参考表均可能仅适用于特定组网/前提（见 topology_tags 与 environment_scope）。若 precheck 或环境探活表明当前组网不适用，请直接跳过（not_applicable），不要强行执行、也不要误记为 card_feedback 失配；仅在适用前提满足但命令/参数在当前固件失效时才记入 card_feedback。reference 级参考表未经当前环境实证，执行前须先以只读命令核对路径与参数。',
     cards,
+    ...(refQuery.sheets.length ? { command_references: refQuery } : {}),
     code_cli_hints: codeCliHints,
     ...(warnings.length ? { warnings } : {}),
   }
