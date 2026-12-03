@@ -115,6 +115,12 @@ async function main() {
     if (itemsPayload !== undefined) {
       const items = Array.isArray(itemsPayload) ? itemsPayload : itemsPayload?.items
       result = await callGateway('/register-cleanup', { items }, cfg)
+    } else if (flags.kind === 'noop') {
+      result = await callGateway('/register-cleanup', {
+        kind: 'noop',
+        target: flags.target,
+        description: flags.desc || '',
+      }, cfg)
     } else if (flags.kind === 'http') {
       const jsonPayload = await readJsonFlag(flags, 'json-file', 'json')
       result = await callGateway('/register-cleanup', {
@@ -144,6 +150,14 @@ async function main() {
         role: flags.role || '',
         keyword: flags.q || '',
         includeDrafts: flags['include-drafts'] === 'true',
+      })
+    } else if (command === 'kp-refs') {
+      const keywords = flags.q ? [flags.q] : []
+      const topologyTags = String(flags.tags || '').split(',').map(s => s.trim()).filter(Boolean)
+      result = await pack.queryCommandReferences({
+        keywords,
+        topologyTags,
+        limit: flags.limit ? Number(flags.limit) : 40,
       })
     } else if (command === 'kp-card') {
       result = await pack.getCard(flags.id, { allowDraft: flags['allow-draft'] === 'true' })
@@ -184,6 +198,11 @@ async function main() {
         ? await readFile(flags['code-file'], 'utf8')
         : String(flags.code || '')
       result = await pack.saveTopoAdapter({ id: flags.id, code })
+    } else if (command === 'kp-save-manual') {
+      const manual = await readJsonFlag(flags, 'manual-file', 'manual')
+      result = await pack.saveManual(manual)
+    } else if (command === 'kp-manuals') {
+      result = { manuals: await pack.readManuals() }
     } else if (command === 'kp-lint') {
       result = await pack.lint()
     } else {

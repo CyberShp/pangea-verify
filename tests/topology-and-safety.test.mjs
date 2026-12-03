@@ -380,3 +380,132 @@ test('parseStage0Snapshot + applyRuntimeNodeProtection auto-detect mgmt NICs and
     await rm(tempDir, { recursive: true, force: true })
   }
 })
+
+test('safety-policy eliminates false-positive blocks on grep ->, awk >, quoted pipes, fdisk -l, kill -0, dd /dev/null, iscsiadm session, and readonly POST queries', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-fp-'))
+  try {
+    const topo = await normalizeTopology(sampleTopologyInput(), { keyDir: tempDir, platform: 'linux' })
+    const hostNode = topo.nodes.host_0
+    const ctrlNode = topo.nodes.ctrl_a
+
+    // Read-only commands that previously tripped redirection / partition / clause regexes
+    const safeReadonlyCmds = [
+      'grep -rn "ctx->state" /var/log/messages',
+      'awk \'$2 > 0 { print $1 " => " $2 }\' /proc/net/dev',
+      'grep -E \'kill|rm|fdisk|reboot\' /var/log/messages 2>&1 | head -n 20',
+      'fdisk -l /dev/sda && parted -l && sfdisk -d /dev/sda',
+      'parted /dev/sda print',
+      'kill -0 1234 && kill -s 0 1234',
+      'dd if=/dev/zero of=/dev/null bs=4k count=1',
+      'cp /var/log/messages /tmp/pangea-msg.log',
+      'iscsiadm -m session -P 3',
+    ]
+    for (const cmd of safeReadonlyCmds) {
+      const res = evaluateCommandSafety(cmd, { phase: 'probe_readonly', node: hostNode, topology: topo })
+      assert.equal(res.blocked, false, `expected unblocked in probe_readonly: ${cmd} (got ${res.code}: ${res.reason})`)
+    }
+
+    // Mutating partition & non-scratch file commands remain strictly blocked
+    assert.equal(evaluateCommandSafety('fdisk /dev/sdb', { phase: 'armed', node: hostNode }).code, 'PARTITION_TABLE_EDIT')
+    assert.equal(evaluateCommandSafety('parted /dev/sdb mklabel gpt', { phase: 'armed', node: hostNode }).code, 'PARTITION_TABLE_EDIT')
+    assert.equal(evaluateCommandSafety('bash -c "kill -9 1234"', { phase: 'probe_readonly', node: ctrlNode }).code, 'PHASE_READONLY_LOCKED')
+    assert.equal(evaluateCommandSafety('cp /tmp/a /etc/b', { phase: 'probe_readonly', node: ctrlNode }).code, 'PHASE_READONLY_LOCKED')
+
+    // Read-only HTTP POST query/auth endpoints pass in probe_readonly while resource creation stays locked
+    assert.equal(evaluateHttpSafety({ method: 'POST', path: '/api/v2/port/query' }, { phase: 'probe_readonly', node: ctrlNode }).blocked, false)
+    assert.equal(evaluateHttpSafety({ method: 'POST', path: '/api/v1/sessions' }, { phase: 'probe_readonly', node: ctrlNode }).blocked, false)
+    assert.equal(evaluateHttpSafety({ method: 'POST', path: '/api/v1/luns' }, { phase: 'probe_readonly', node: ctrlNode }).blocked, true)
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('A1 & A2: resolvePortSlotSpecs maps array/host card slots and non-mgmt ports default to unlocked unless whitelist or strict_isolation is set', async () => {
+  const { resolvePortSlotSpecs: resolveSlots } = await import('../src/index.js')
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-slots-'))
+  let session = null
+  try {
+    const snapOut = [
+      'PANGEA_PREFLIGHT_OK',
+      '---PANGEA_SNAP_BEGIN---',
+      'SSH_CONN:10.10.0.1 51000 10.10.1.11 22',
+      'DEF_DEV:eno1',
+      'ADDR:eno1 inet 10.10.1.11/24',
+      'ADDR:ens1f0 inet 192.168.10.11/24',
+      'ADDR:ens1f1 inet 192.168.10.12/24',
+      'LINK:eno1 UP',
+      'LINK:ens1f0 UP',
+      'LINK:ens1f1 UP',
+      'NIC_HW:ens1f0 bdf=0000:3b:00.0 slot=1 dev_port=0',
+      'NIC_HW:ens1f1 bdf=0000:3b:00.1 slot=1 dev_port=0',
+      'ARRAY_PORT:id=CTE0.IOM2.P0 nic=eth_iom2_p0 ip=192.168.20.101 state=UP',
+      'ARRAY_PORT:id=CTE1.IOM2.P1 nic=eth_iom2_p1 ip=192.168.20.102 state=UP',
+      'PROC:4321 custom_tgt_d',
+      'TOOL_PATH:custom_cli=/opt/vendor/bin/custom_cli',
+      'TOOLS:ip ethtool custom_cli ',
+      '---PANGEA_SNAP_END---',
+    ].join('\n')
+
+    // Case A (A1 Default): dataNics/dataIps/portSlots all blank & strictIsolation=false -> non-mgmt NICs unlocked!
+    const snapOpen = parseStage0Snapshot(snapOut, {
+      sshIp: '10.10.1.11',
+      strictIsolation: false,
+    })
+    assert.equal(snapOpen.enforce_in_use_lock, false)
+    assert.deepEqual(snapOpen.mgmt_nics, ['eno1'])
+    assert.ok(snapOpen.available_data_nics.includes('ens1f0'))
+    assert.ok(snapOpen.available_data_nics.includes('ens1f1'))
+    assert.ok(snapOpen.available_data_nics.includes('CTE0.IOM2.P0'))
+    assert.ok(snapOpen.available_data_ips.includes('192.168.10.11'))
+    assert.ok(snapOpen.available_data_ips.includes('192.168.20.101'))
+    assert.equal(snapOpen.tool_paths.custom_cli, '/opt/vendor/bin/custom_cli')
+    assert.equal(snapOpen.discovered_daemons[0].name, 'custom_tgt_d')
+
+    // Slot resolution for both array-side ("0控2槽0口", "B控2槽1口") and host-side ("1槽0口和1口", "Slot 1 Port 1")
+    const arrayResolved = resolveSlots(['0控2槽0口', 'B控2槽1口'], snapOpen.port_map)
+    assert.deepEqual(arrayResolved.nics, ['eth_iom2_p0', 'CTE0.IOM2.P0', 'eth_iom2_p1', 'CTE1.IOM2.P1'])
+    assert.deepEqual(arrayResolved.ips, ['192.168.20.101', '192.168.20.102'])
+
+    const hostResolved = resolveSlots('请使用 1槽0口和1口 测试闪断', snapOpen.port_map)
+    assert.deepEqual(hostResolved.nics, ['ens1f0', 'ens1f1'])
+
+    // Case B: Card/slot configured on port_slots=['Slot 1 Port 0'] -> whitelists ens1f0 and locks ens1f1!
+    const snapSlotScoped = parseStage0Snapshot(snapOut, {
+      sshIp: '10.10.1.11',
+      portSlots: ['Slot 1 Port 0'],
+    })
+    assert.equal(snapSlotScoped.enforce_in_use_lock, true)
+    assert.deepEqual(snapSlotScoped.whitelisted_data_nics, ['ens1f0'])
+    assert.deepEqual(snapSlotScoped.unlisted_in_use_nics, ['ens1f1'])
+
+    // Verify runtime gateway in A1 open mode locks eno1 (mgmt) while allowing ens1f0 & ens1f1
+    const topo = await normalizeTopology({
+      id: 'open-bench',
+      name: '专属测试台架',
+      nodes: {
+        host_0: {
+          role: 'host',
+          ssh: { ip: '10.10.1.11', username: 'root', auth_kind: 'password', password: 'pw' },
+        },
+      },
+    }, { keyDir: tempDir, platform: 'linux' })
+    session = await startGatewaySession({
+      resolvedTopology: topo,
+      transcriptPath: path.join(tempDir, 'tr.jsonl'),
+      initialPhase: 'armed',
+    })
+    const openProt = session.applyRuntimeNodeProtection('host_0', {
+      mgmt_nics: snapOpen.mgmt_nics,
+      mgmt_ips: snapOpen.mgmt_ips,
+      in_use_nics: snapOpen.enforce_in_use_lock ? snapOpen.unlisted_in_use_nics : [],
+      in_use_ips: snapOpen.enforce_in_use_lock ? snapOpen.unlisted_in_use_ips : [],
+    })
+    const openNode = { ...topo.nodes.host_0, protected: openProt }
+    assert.equal(evaluateCommandSafety('ip link set eno1 down', { phase: 'armed', node: openNode, topology: topo }).code, 'PROTECTED_MGMT_NIC')
+    assert.equal(evaluateCommandSafety('ip link set ens1f0 down', { phase: 'armed', node: openNode, topology: topo }).blocked, false)
+    assert.equal(evaluateCommandSafety('ip link set ens1f1 down', { phase: 'armed', node: openNode, topology: topo }).blocked, false)
+  } finally {
+    await session?.close({ runCleanups: false })
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})

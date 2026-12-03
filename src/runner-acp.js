@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { KnowledgePack, validateFormalCardStamp } from './knowledge.js'
+import { KnowledgePack, extractReferenceSearchTerms, validateDomainManual, validateFormalCardStamp } from './knowledge.js'
 import { lookupCodeCliHints } from './code-index.js'
 
 const posixPath = value => String(value ?? '').replaceAll('\\', '/')
@@ -36,47 +36,115 @@ function collectKeywordsFromContext(targets = [], environmentHints = null) {
   return parts
 }
 
-export async function buildBatchKnowledgeContext({ packDir, targets = [], topology = null, environmentHints = null } = {}) {
-  if (!packDir) return null
-  const pack = new KnowledgePack(packDir)
-  // Gate 4: Batch execution strictly consumes verified/human_attested cards only (never drafts)
-  const catalog = await pack.readCatalog({ includeDrafts: false })
-  const availableRoles = topology?.nodes
-    ? new Set(Object.values(topology.nodes).map(n => n.role))
-    : null
-  const roleMatched = availableRoles
-    ? catalog.cards.filter(c => (c.required_roles || []).every(r => availableRoles.has(r)))
-    : catalog.cards
+function selectDomainPresets({ presetProfiles = [], localManuals = [], detectedTools = [], keywords = [] } = {}) {
+  const merged = new Map()
+  for (const raw of Array.isArray(presetProfiles) ? presetProfiles : []) {
+    const checked = validateDomainManual(raw)
+    if (checked.ok) merged.set(checked.value.id, { ...checked.value, source: 'builtin' })
+  }
+  for (const raw of Array.isArray(localManuals) ? localManuals : []) {
+    const checked = validateDomainManual(raw)
+    if (checked.ok) merged.set(checked.value.id, { ...checked.value, source: 'knowledge_pack' })
+  }
+  if (merged.size === 0) return []
 
+  const toolSet = new Set(
+    (Array.isArray(detectedTools) ? detectedTools : [])
+      .map(t => String(t || '').trim().toLowerCase())
+      .filter(Boolean),
+  )
+  const searchTerms = extractReferenceSearchTerms(keywords)
+  const selected = []
+  for (const manual of merged.values()) {
+    const triggers = (manual.trigger_tools || []).map(t => t.toLowerCase())
+    const toolHit = triggers.length > 0 && triggers.some(t => toolSet.has(t))
+    let kwHit = false
+    if (!manual.always_on && !toolHit && searchTerms.length > 0) {
+      const hay = [
+        manual.id,
+        manual.title,
+        manual.summary || '',
+        ...(manual.conventions || []),
+        ...(manual.examples || []),
+        ...(manual.trigger_tools || []),
+      ].join(' ').toLowerCase()
+      kwHit = searchTerms.some(({ term }) => hay.includes(term))
+    }
+    if (manual.always_on || toolHit || kwHit) {
+      selected.push(manual)
+    }
+  }
+  return selected
+}
+
+export async function buildBatchKnowledgeContext({
+  packDir = '',
+  targets = [],
+  topology = null,
+  environmentHints = null,
+  presetProfiles = [],
+  detectedTools = [],
+} = {}) {
+  const hasPackDir = Boolean(String(packDir || '').trim())
+  const hasPresets = Array.isArray(presetProfiles) && presetProfiles.length > 0
+  if (!hasPackDir && !hasPresets) return null
+
+  const keywords = collectKeywordsFromContext(targets, environmentHints)
   const cards = []
   const warnings = []
-  for (const summary of roleMatched) {
-    const full = await pack.getCard(summary.id, { allowDraft: false })
-    if (!full) continue
-    const stamp = validateFormalCardStamp(full)
-    if (!stamp.ok) {
-      warnings.push(stamp.error)
-      continue
+  let refQuery = { sheets: [], matched_entries: [] }
+  let codeCliHints = []
+  let localManuals = []
+  let packRoot = ''
+
+  if (hasPackDir) {
+    const pack = new KnowledgePack(packDir)
+    packRoot = pack.root
+    // Gate 4: Batch execution strictly consumes verified/human_attested cards only (never drafts)
+    const catalog = await pack.readCatalog({ includeDrafts: false })
+    const availableRoles = topology?.nodes
+      ? new Set(Object.values(topology.nodes).map(n => n.role))
+      : null
+    const roleMatched = availableRoles
+      ? catalog.cards.filter(c => (c.required_roles || []).every(r => availableRoles.has(r)))
+      : catalog.cards
+
+    for (const summary of roleMatched) {
+      const full = await pack.getCard(summary.id, { allowDraft: false })
+      if (!full) continue
+      const stamp = validateFormalCardStamp(full)
+      if (!stamp.ok) {
+        warnings.push(stamp.error)
+        continue
+      }
+      cards.push(summary)
     }
-    cards.push(summary)
+
+    const envTags = [
+      ...(Array.isArray(topology?.vars?.topology_tags) ? topology.vars.topology_tags : []),
+      ...(typeof topology?.vars?.topology_tags === 'string' ? topology.vars.topology_tags.split(/[,，、;\s]+/) : []),
+      ...(Array.isArray(environmentHints?.topology_tags) ? environmentHints.topology_tags : []),
+    ].map(v => String(v || '').trim()).filter(Boolean)
+    refQuery = await pack.queryCommandReferences({ keywords, topologyTags: envTags, limit: 25 })
+    localManuals = await pack.readManuals()
+
+    const sourcePaths = collectSourcePathsFromTargets(targets)
+    codeCliHints = await lookupCodeCliHints(packDir, sourcePaths)
   }
 
-  const envTags = [
-    ...(Array.isArray(topology?.vars?.topology_tags) ? topology.vars.topology_tags : []),
-    ...(typeof topology?.vars?.topology_tags === 'string' ? topology.vars.topology_tags.split(/[,，、;\s]+/) : []),
-    ...(Array.isArray(environmentHints?.topology_tags) ? environmentHints.topology_tags : []),
-  ].map(v => String(v || '').trim()).filter(Boolean)
-  const keywords = collectKeywordsFromContext(targets, environmentHints)
-  const refQuery = await pack.queryCommandReferences({ keywords, topologyTags: envTags, limit: 25 })
-
-  const sourcePaths = collectSourcePathsFromTargets(targets)
-  const codeCliHints = await lookupCodeCliHints(packDir, sourcePaths)
+  const domainPresets = selectDomainPresets({
+    presetProfiles,
+    localManuals,
+    detectedTools,
+    keywords,
+  })
 
   return {
-    pack_root: pack.root,
-    read_only_batch_policy: '只允许只读消费 verified/human_attested 正式能力卡与 reference 操作命令参考表；严禁跑批中途改写知识包文件。',
+    ...(packRoot ? { pack_root: packRoot } : {}),
+    read_only_batch_policy: '只允许只读消费 verified/human_attested 正式能力卡、domain_presets 先验交互规范与 reference 操作命令参考表；严禁跑批中途改写知识包文件。',
     applicability_policy: '每张能力卡和参考表均可能仅适用于特定组网/前提（见 topology_tags 与 environment_scope）。若 precheck 或环境探活表明当前组网不适用，请直接跳过（not_applicable），不要强行执行、也不要误记为 card_feedback 失配；仅在适用前提满足但命令/参数在当前固件失效时才记入 card_feedback。reference 级参考表未经当前环境实证，执行前须先以只读命令核对路径与参数。',
     cards,
+    ...(domainPresets.length ? { domain_presets: domainPresets } : {}),
     ...(refQuery.sheets.length ? { command_references: refQuery } : {}),
     code_cli_hints: codeCliHints,
     ...(warnings.length ? { warnings } : {}),

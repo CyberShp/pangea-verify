@@ -178,8 +178,39 @@ function parseWorkbookSheets(workbookXml, relsXml) {
   return sheets
 }
 
+function parseCellRef(ref) {
+  const m = /^([A-Za-z]+)(\d+)$/.exec(String(ref || '').trim())
+  if (!m) return null
+  const col = colLettersToIndex(m[1])
+  const row = Number.parseInt(m[2], 10)
+  if (col < 0 || !Number.isInteger(row) || row < 1) return null
+  return { col, row }
+}
+
+function parseMergedCellRanges(sheetXml) {
+  const ranges = []
+  const mergeRe = /<(?:[a-zA-Z0-9_-]+:)?mergeCell\b([^>]*?)\/?>/g
+  let m
+  while ((m = mergeRe.exec(sheetXml)) !== null) {
+    const attrs = parseAttributes(m[1])
+    const parts = String(attrs.ref || '').split(':')
+    if (parts.length !== 2) continue
+    const start = parseCellRef(parts[0])
+    const end = parseCellRef(parts[1])
+    if (!start || !end) continue
+    ranges.push({
+      colStart: Math.min(start.col, end.col),
+      colEnd: Math.max(start.col, end.col),
+      rowStart: Math.min(start.row, end.row),
+      rowEnd: Math.max(start.row, end.row),
+    })
+  }
+  return ranges
+}
+
 function parseWorksheetRows(sheetXml, sharedStrings) {
   const rawRows = []
+  const rowByNumber = new Map()
   const rowRe = /<(?:[a-zA-Z0-9_-]+:)?row\b([^>]*)>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?row>/g
   let rowMatch
   while ((rowMatch = rowRe.exec(sheetXml)) !== null) {
@@ -231,18 +262,109 @@ function parseWorksheetRows(sheetXml, sharedStrings) {
       cells[colIdx] = String(value ?? '').trim()
     }
     if (cells.some(Boolean)) {
-      rawRows.push({ rowNumber, cells })
+      const entry = { rowNumber, cells }
+      rawRows.push(entry)
+      rowByNumber.set(rowNumber, entry)
     }
   }
+
+  const merges = parseMergedCellRanges(sheetXml)
+  for (const range of merges) {
+    const originRow = rowByNumber.get(range.rowStart)
+    const originVal = originRow?.cells?.[range.colStart] || ''
+    if (!originVal) continue
+    if (range.colStart === range.colEnd && range.rowEnd > range.rowStart) {
+      for (let r = range.rowStart + 1; r <= range.rowEnd; r += 1) {
+        const targetRow = rowByNumber.get(r)
+        if (!targetRow) continue
+        while (targetRow.cells.length <= range.colStart) targetRow.cells.push('')
+        if (!targetRow.cells[range.colStart]) targetRow.cells[range.colStart] = originVal
+      }
+    } else if (range.rowStart === range.rowEnd && range.colEnd > range.colStart && originRow) {
+      for (let c = range.colStart + 1; c <= range.colEnd; c += 1) {
+        while (originRow.cells.length <= c) originRow.cells.push('')
+        if (!originRow.cells[c]) originRow.cells[c] = `${originVal}_${c - range.colStart + 1}`
+      }
+    }
+  }
+
   return rawRows
+}
+
+export function looksLikeCliCell(text) {
+  const s = String(text ?? '').trim()
+  if (!s || s.length < 3) return false
+  if (/^(?:https?:\/\/|\d+(?:\.\d+)?$)/.test(s)) return false
+  if (/(?:^|\s)--?[A-Za-z0-9][\w-]*(?:\s|=|$)/.test(s)) return true
+  if (/(?:^|\s)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+/.test(s)) return true
+  if (/[|;&]/.test(s) && /[A-Za-z0-9_]/.test(s)) return true
+  if (/^[A-Za-z_.][A-Za-z0-9._/-]*(?:\s+[A-Za-z0-9._/:=-]+){1,}/.test(s) && !/^[A-Z][a-z]+(?:\s+[A-Za-z]+){0,3}$/.test(s)) {
+    return true
+  }
+  return false
+}
+
+const HEADER_KEYWORD_RE = /^(?:序号|编号|id|card_id|模块|子模块|所属模块|关联模块|分类|类别|领域|所属领域|domain|module|modules|category|场景|测试场景|适用场景|触发场景|功能|操作|操作项|操作名称|名称|标题|步骤|步骤说明|用途|测试意图|scenario|title|name|operation|intent|命令字|命令|指令|子命令|命令行|命令模板|命令格式|操作命令|执行命令|诊断命令|查询命令|注入命令|控制命令|语法|用法|调用方式|动作|执行动作|注入动作|cli|cmd|command|commands|syntax|usage|action|execute|示例|样例|命令示例|输入示例|调用示例|example|examples|sample|参数|参数说明|选项|params?|parameters?|options?|args?|节点|执行节点|节点角色|目标节点|位置|角色|target|role|roles|node|前置|前置条件|前置检查|前置探活|适用前提|前提|precheck|precondition|预期|预期结果|预期输出|预期观测|回显|输出|验证|验证方式|效果验证|expected|verify|verify_effect|output|清理|恢复|清理命令|恢复命令|清理恢复|对偶恢复|cleanup|restore|组网|适用组网|组网标签|组网类型|适用环境|环境标签|环境类型|环境前提|topology|topology_tags|tags?|scope|environment_scope|备注|说明|补充说明|注意事项|负责人|版本|适用版本|notes?|remark|description|desc|version|version_match)$/i
+
+const HEADER_FRAGMENT_RE = /(?:命令字|命令|指令|语法|用法|示例|参数|场景|功能|模块|节点|角色|前置|前提|预期|回显|清理|恢复|组网|备注|说明|编号|序号|名称|标题|command|cmd|cli|syntax|usage|example|param|scenario|target|expect|cleanup|note)/i
+
+function isHeaderLikeCell(raw) {
+  const clean = String(raw ?? '').trim().replace(/[\s*`（）()【】[\]:：]+/g, '')
+  if (!clean || clean.length > 28) return false
+  if (looksLikeCliCell(raw)) return false
+  if (/[:：].{2,}/.test(String(raw ?? '').trim())) return false
+  return HEADER_KEYWORD_RE.test(clean) || (clean.length <= 14 && HEADER_FRAGMENT_RE.test(clean))
+}
+
+function detectHeaderRowIndex(rawRows) {
+  if (rawRows.length === 0) return -1
+  if (rawRows.length === 1) {
+    const only = rawRows[0].cells.filter(Boolean)
+    const headerHits = only.filter(isHeaderLikeCell).length
+    if (headerHits > 0 && headerHits >= Math.ceil(only.length / 2)) return 0
+    return -1
+  }
+
+  const scanLimit = Math.min(rawRows.length - 1, 15)
+  const maxColsOverall = rawRows.reduce((m, r) => Math.max(m, r.cells.filter(Boolean).length), 0)
+  let bestIdx = -1
+  let bestScore = -Infinity
+
+  for (let i = 0; i < scanLimit; i += 1) {
+    const nonEmpty = rawRows[i].cells.filter(Boolean)
+    if (nonEmpty.length === 0) continue
+    const headerHits = nonEmpty.filter(isHeaderLikeCell).length
+    const cliHits = nonEmpty.filter(looksLikeCliCell).length
+    const kvBannerHits = nonEmpty.filter(c => /.+[:：].+/.test(c) && c.length > 6).length
+    const narrowBannerPenalty = nonEmpty.length < Math.min(3, maxColsOverall) && headerHits === 0 ? 15 : 0
+    const score = headerHits * 12 + Math.min(nonEmpty.length, 10) * 2 - cliHits * 10 - kvBannerHits * 8 - narrowBannerPenalty - i * 0.5
+    if (score > bestScore) {
+      bestScore = score
+      bestIdx = i
+    }
+  }
+
+  if (bestIdx >= 0) {
+    const chosenCells = rawRows[bestIdx].cells.filter(Boolean)
+    const chosenHeaderHits = chosenCells.filter(isHeaderLikeCell).length
+    const chosenCliHits = chosenCells.filter(looksLikeCliCell).length
+    if (chosenHeaderHits === 0 && chosenCliHits > 0) {
+      return -1
+    }
+    if (chosenHeaderHits > 0) return bestIdx
+  }
+
+  const firstMulti = rawRows.findIndex((r, idx) => idx < rawRows.length - 1 && r.cells.filter(Boolean).length >= 2 && !r.cells.some(looksLikeCliCell))
+  if (firstMulti >= 0) return firstMulti
+  if (rawRows[0].cells.some(looksLikeCliCell)) return -1
+  const fallback = rawRows.findIndex(r => r.cells.filter(Boolean).length >= 2)
+  return fallback >= 0 ? fallback : 0
 }
 
 function buildSheetResult(sheetName, rawRows) {
   if (!rawRows.length) return null
-  // Locate the first plausible header row (prefer first row with >=2 non-empty cells)
-  let headerIdx = rawRows.findIndex(r => r.cells.filter(Boolean).length >= 2)
-  if (headerIdx < 0) headerIdx = 0
-  const headerCells = rawRows[headerIdx].cells
+  const headerIdx = detectHeaderRowIndex(rawRows)
+  const headerCells = headerIdx >= 0 ? rawRows[headerIdx].cells : []
   const maxCols = rawRows.reduce((max, r) => Math.max(max, r.cells.length), headerCells.length)
   const headers = []
   const used = new Map()
@@ -253,8 +375,9 @@ function buildSheetResult(sheetName, rawRows) {
     headers.push(seenCount === 0 ? base : `${base}_${seenCount + 1}`)
   }
 
+  const startRow = headerIdx >= 0 ? headerIdx + 1 : 0
   const rows = []
-  for (let i = headerIdx + 1; i < rawRows.length; i += 1) {
+  for (let i = startRow; i < rawRows.length; i += 1) {
     const entry = rawRows[i]
     const values = {}
     let hasValue = false
@@ -296,7 +419,7 @@ export function parseXlsxBuffer(input) {
     if (built && built.rows.length > 0) sheets.push(built)
   }
   if (!sheets.length) {
-    throw new Error('未能从 .xlsx 表格中解析出有效数据行（请确认表头下方存在非空命令记录）')
+    throw new Error('未能从 .xlsx 表格中解析出有效数据行（请确认文件中存在非空命令记录）')
   }
   return { format: 'xlsx', sheets }
 }
@@ -354,9 +477,144 @@ export function parseDelimitedTable(rawText, { delimiter = ',' } = {}) {
 
   const sheet = buildSheetResult('Sheet1', parsedRows)
   if (!sheet || sheet.rows.length === 0) {
-    throw new Error('未能从表格文本中解析出有效数据行（至少需要表头行与一条记录行）')
+    throw new Error('未能从表格文本中解析出有效数据行')
   }
   return { format: delimiter === '\t' ? 'tsv' : 'csv', sheets: [sheet] }
+}
+
+export function parseMarkdownTables(rawText) {
+  const lines = String(rawText ?? '').replace(/^\uFEFF/, '').split(/\r?\n/)
+  const sheets = []
+  let currentHeading = ''
+  let block = []
+  let startLine = 1
+
+  const flushBlock = () => {
+    if (block.length >= 2) {
+      const sepMatch = block[1].cells.every(c => /^:?-{2,}:?$/.test(c) || !c)
+      const filtered = sepMatch ? [block[0], ...block.slice(2)] : block
+      const built = buildSheetResult(currentHeading || `Sheet${sheets.length + 1}`, filtered)
+      if (built && built.rows.length > 0) sheets.push(built)
+    }
+    block = []
+  }
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const trimmed = lines[i].trim()
+    const hMatch = /^#{1,4}\s+(.+)$/.exec(trimmed)
+    if (hMatch) {
+      flushBlock()
+      currentHeading = hMatch[1].trim().slice(0, 40)
+      continue
+    }
+    if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length > 2) {
+      if (!block.length) startLine = i + 1
+      const cells = trimmed.slice(1, -1).split('|').map(c => c.trim().replace(/^`+|`+$/g, ''))
+      block.push({ rowNumber: startLine + block.length, cells })
+    } else if (block.length) {
+      flushBlock()
+    }
+  }
+  flushBlock()
+  return sheets
+}
+
+export function parseFreeformCommandText(rawText, { sheetName = 'Sheet1' } = {}) {
+  const lines = String(rawText ?? '').replace(/^\uFEFF/, '').split(/\r?\n/)
+  const rows = []
+  let currentSection = ''
+  let pendingComment = ''
+  let inFence = false
+  let fenceLines = []
+  let fenceStart = 1
+
+  const pushEntry = (rowNum, scenario, command, notes = '') => {
+    const cleanCmd = String(command ?? '').trim().replace(/^\$\s+|^#\s+(?=[A-Za-z/])/, '')
+    if (!cleanCmd) return
+    const cleanScenario = String(scenario || currentSection || '').trim()
+    const cleanNotes = String(notes || '').trim()
+    const values = { 场景: cleanScenario, 操作命令: cleanCmd, 备注: cleanNotes }
+    rows.push({
+      sheet: sheetName,
+      row_index: rowNum,
+      values,
+      cells: [cleanScenario, cleanCmd, cleanNotes],
+    })
+  }
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const raw = lines[i]
+    const trimmed = raw.trim()
+    if (/^```/.test(trimmed)) {
+      if (!inFence) {
+        inFence = true
+        fenceLines = []
+        fenceStart = i + 1
+      } else {
+        inFence = false
+        const nonComments = []
+        let inlineDoc = pendingComment
+        for (const fl of fenceLines) {
+          const ft = fl.trim()
+          if (!ft) continue
+          if (ft.startsWith('#') && !/^#!\//.test(ft)) {
+            inlineDoc = ft.replace(/^#+\s*/, '').trim()
+            continue
+          }
+          nonComments.push({ cmd: ft, desc: inlineDoc })
+          inlineDoc = ''
+        }
+        for (const item of nonComments) {
+          pushEntry(fenceStart, item.desc || currentSection, item.cmd)
+        }
+        pendingComment = ''
+      }
+      continue
+    }
+    if (inFence) {
+      fenceLines.push(raw)
+      continue
+    }
+    if (!trimmed) {
+      pendingComment = ''
+      continue
+    }
+    const heading = /^#{1,4}\s+(.+)$/.exec(trimmed)
+    if (heading) {
+      currentSection = heading[1].trim()
+      pendingComment = ''
+      continue
+    }
+    if (/^(?:\/\/|#|--|;)\s*(.+)$/.test(trimmed)) {
+      pendingComment = trimmed.replace(/^(?:\/\/|#|--|;)\s*/, '').trim()
+      continue
+    }
+    const backtickMatch = /^[-*+\d.)\s]*([^`]{1,60}?)\s*[:：—-]\s*`([^`]+)`(?:\s*[（(](.+)[)）])?$/.exec(trimmed)
+    if (backtickMatch) {
+      pushEntry(i + 1, backtickMatch[1], backtickMatch[2], backtickMatch[3] || pendingComment)
+      pendingComment = ''
+      continue
+    }
+    const kvCmdMatch = /^(?:[-*+]\s*)?(?:命令字?|操作命令|执行命令|诊断命令|语法|用法|示例|cmd|cli|command)\s*[:：]\s*(.+)$/i.exec(trimmed)
+    if (kvCmdMatch) {
+      pushEntry(i + 1, pendingComment || currentSection, kvCmdMatch[1].replace(/^`+|`+$/g, ''))
+      pendingComment = ''
+      continue
+    }
+    const cleanedBullet = trimmed.replace(/^(?:[-*+]|\d+[.)、])\s+/, '').replace(/^`+|`+$/g, '')
+    if (looksLikeCliCell(cleanedBullet) || /^\$\s+\S+/.test(cleanedBullet)) {
+      pushEntry(i + 1, pendingComment || currentSection, cleanedBullet)
+      pendingComment = ''
+    } else {
+      pendingComment = cleanedBullet
+    }
+  }
+
+  if (!rows.length) return null
+  return {
+    format: 'text',
+    sheets: [{ name: sheetName, headers: ['场景', '操作命令', '备注'], rows }],
+  }
 }
 
 export function parseSpreadsheetInput({ buffer = null, filename = '', text = '' } = {}) {
@@ -372,16 +630,34 @@ export function parseSpreadsheetInput({ buffer = null, filename = '', text = '' 
     if (lowerName.endsWith('.xlsx') || buf.subarray(0, 4).equals(ZIP_MAGIC)) {
       return parseXlsxBuffer(buf)
     }
-    const decoded = buf.toString('utf8')
-    const delimiter = lowerName.endsWith('.tsv') || (!lowerName.endsWith('.csv') && decoded.includes('\t')) ? '\t' : ','
-    return parseDelimitedTable(decoded, { delimiter })
+    return parseSpreadsheetInput({ buffer: null, filename, text: buf.toString('utf8') })
   }
 
   const cleanText = String(text ?? '').replace(/^\uFEFF/, '').trim()
   if (!cleanText) {
-    throw new Error('请上传 .xlsx / .csv 文件，或粘贴表格内容')
+    throw new Error('请上传 .xlsx / .csv / .md / .txt 命令文件，或直接粘贴内容')
   }
-  const firstLine = cleanText.split(/\r?\n/)[0] || ''
-  const delimiter = lowerName.endsWith('.tsv') || firstLine.includes('\t') ? '\t' : ','
-  return parseDelimitedTable(cleanText, { delimiter })
+
+  const mdSheets = parseMarkdownTables(cleanText)
+  if (mdSheets.length > 0) {
+    return { format: 'markdown', sheets: mdSheets }
+  }
+
+  const nonEmptyLines = cleanText.split(/\r?\n/).filter(l => l.trim())
+  const hasTabs = lowerName.endsWith('.tsv') || nonEmptyLines.some(l => l.includes('\t'))
+  if (hasTabs) {
+    return parseDelimitedTable(cleanText, { delimiter: '\t' })
+  }
+
+  const isTextDocExt = /\.(?:md|markdown|txt|sh|bash|log)$/i.test(lowerName)
+  const commaLines = nonEmptyLines.filter(l => l.includes(','))
+  if (lowerName.endsWith('.csv') || (!isTextDocExt && nonEmptyLines.length >= 2 && commaLines.length >= Math.min(2, nonEmptyLines.length))) {
+    return parseDelimitedTable(cleanText, { delimiter: ',' })
+  }
+
+  const sheetLabel = lowerName ? lowerName.replace(/\.[a-z0-9]+$/i, '') : 'Sheet1'
+  const freeform = parseFreeformCommandText(cleanText, { sheetName: sheetLabel || 'Sheet1' })
+  if (freeform) return freeform
+
+  return parseDelimitedTable(cleanText, { delimiter: ',' })
 }

@@ -71,13 +71,13 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'gateway_register_cleanup',
-    description: '登记对偶恢复命令（SSH 或 HTTP），合法登记后将物理阶段锁从 PROBE_READONLY 解锁至 ARMED',
+    description: '登记对偶恢复命令（SSH、HTTP 或无需回滚说明 noop），合法登记后将物理阶段锁从 PROBE_READONLY 解锁至 ARMED',
     inputSchema: {
       type: 'object',
       properties: {
         session_id: { type: 'string' },
         target: { type: 'string' },
-        kind: { type: 'string', enum: ['ssh', 'http'] },
+        kind: { type: 'string', enum: ['ssh', 'http', 'noop'] },
         command: { type: 'string' },
         method: { type: 'string' },
         path: { type: 'string' },
@@ -150,6 +150,18 @@ const TOOL_DEFINITIONS = [
         role: { type: 'string' },
         keyword: { type: 'string' },
         include_drafts: { type: 'boolean' },
+      },
+    },
+  },
+  {
+    name: 'knowledge_query_references',
+    description: '检索已导入的命令参考表（Excel/CSV/Markdown/文本命令字与示例），支持中英文分词与标签加权',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        keywords: { type: 'array', items: { type: 'string' } },
+        topology_tags: { type: 'array', items: { type: 'string' } },
+        limit: { type: 'number' },
       },
     },
   },
@@ -392,6 +404,13 @@ export class TrainerMcpServer {
           includeDrafts: Boolean(args.include_drafts),
         }),
       }
+    }
+    if (name === 'knowledge_query_references') {
+      return await this.pack.queryCommandReferences({
+        keywords: Array.isArray(args.keywords) ? args.keywords : (args.keyword ? [args.keyword] : []),
+        topologyTags: Array.isArray(args.topology_tags) ? args.topology_tags : [],
+        limit: args.limit || 40,
+      })
     }
     if (name === 'knowledge_get_card') {
       const card = await this.pack.getCard(args.card_id, { allowDraft: Boolean(args.allow_draft) })

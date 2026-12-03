@@ -32,6 +32,7 @@ export {
   buildVerificationPrompt,
   hasPositiveHitCount,
   parseStage0Snapshot,
+  resolvePortSlotSpecs,
   startGatewaySession,
   validateVerificationResult,
 } from './harness.js'
@@ -39,13 +40,18 @@ export {
 export {
   KnowledgePack,
   checkCardDeBinding,
+  extractReferenceSearchTerms,
   validateCapabilityCard,
   validateCommandReference,
+  validateDomainManual,
   validateFormalCardStamp,
 } from './knowledge.js'
 
 export {
+  looksLikeCliCell,
   parseDelimitedTable,
+  parseFreeformCommandText,
+  parseMarkdownTables,
   parseSpreadsheetInput,
   parseXlsxBuffer,
 } from './spreadsheet.js'

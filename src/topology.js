@@ -43,10 +43,14 @@ async function normalizeSshEndpoint(value, nodeLabel, { existing = null, keyDir,
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`${nodeLabel}.ssh.port 必须在 1 到 65535 之间`)
 
   const authKind = value.auth_kind === 'key' ? 'key' : value.auth_kind === 'agent' ? 'agent' : 'password'
+  const probeTools = cleanStringList(value.probe_tools).filter(t => /^[A-Za-z0-9._-]+$/.test(t))
+  const probeDirs = cleanStringList(value.probe_dirs).filter(d => /^\/[A-Za-z0-9._/-]+$/.test(d))
   const extra = {
     ...(cleanText(value.default_workdir) ? { default_workdir: cleanText(value.default_workdir) } : {}),
     ...(cleanText(value.default_process) ? { default_process: cleanText(value.default_process) } : {}),
     ...(cleanStringList(value.default_log_paths).length ? { default_log_paths: cleanStringList(value.default_log_paths) } : {}),
+    ...(probeTools.length ? { probe_tools: probeTools } : {}),
+    ...(probeDirs.length ? { probe_dirs: probeDirs } : {}),
   }
 
   if (authKind === 'agent') {
@@ -195,10 +199,12 @@ export async function normalizeTopology(profile, { existing = null, keyDir, plat
     ])
     const mgmtNics = cleanStringList(rawProtected.mgmt_nics)
     const bootDisks = cleanStringList(rawProtected.boot_disks)
+    const strictIsolation = rawProtected.strict_isolation === true
 
     const rawTest = rawNode.test_resources && typeof rawNode.test_resources === 'object' ? rawNode.test_resources : {}
     const dataNics = cleanStringList(rawTest.data_nics)
     const dataIps = cleanStringList(rawTest.data_ips)
+    const portSlots = cleanStringList(rawTest.port_slots)
     const blockDevices = cleanStringList(rawTest.block_devices)
     const processes = cleanStringList(rawTest.processes)
     const paths = cleanStringList(rawTest.paths)
@@ -241,10 +247,12 @@ export async function normalizeTopology(profile, { existing = null, keyDir, plat
         mgmt_ips: mgmtIps,
         mgmt_nics: mgmtNics,
         boot_disks: bootDisks,
+        ...(strictIsolation ? { strict_isolation: true } : {}),
       },
       test_resources: {
         data_nics: dataNics,
         data_ips: dataIps,
+        ...(portSlots.length ? { port_slots: portSlots } : {}),
         block_devices: blockDevices,
         processes,
         paths,
@@ -304,6 +312,8 @@ export function redactTopology(topology) {
       ...(node.ssh.default_workdir ? { default_workdir: node.ssh.default_workdir } : {}),
       ...(node.ssh.default_process ? { default_process: node.ssh.default_process } : {}),
       ...(node.ssh.default_log_paths?.length ? { default_log_paths: [...node.ssh.default_log_paths] } : {}),
+      ...(node.ssh.probe_tools?.length ? { probe_tools: [...node.ssh.probe_tools] } : {}),
+      ...(node.ssh.probe_dirs?.length ? { probe_dirs: [...node.ssh.probe_dirs] } : {}),
     } : undefined
     const http = node.http ? {
       base_url: node.http.base_url,

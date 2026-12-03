@@ -234,3 +234,189 @@ test('KnowledgePack stores scoped CapabilityCards and CommandReferences verbatim
   assert.equal(del.deleted, true)
   assert.equal((await pack.readCatalog()).references.length, 0)
 })
+
+test('schema-free command import handles banner/merged-cell xlsx, headerless CSV, Markdown/text files, 命令字 inference, and unspaced Chinese retrieval', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pv-schemafree-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const pack = new KnowledgePack(root)
+
+  // 1. .xlsx with Row 1 title banner + Row 2 headers ("模块", "命令字", "参数", "示例") + merged cell A3:A4
+  const bannerSheetXml = [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<worksheet>',
+    '<sheetData>',
+    '<row r="1"><c r="A1" t="inlineStr"><is><t>阵列诊断命令手册 v2.4（内部整理）</t></is></c></row>',
+    '<row r="2">',
+    '<c r="A2" t="inlineStr"><is><t>所属模块</t></is></c>',
+    '<c r="B2" t="inlineStr"><is><t>命令字</t></is></c>',
+    '<c r="C2" t="inlineStr"><is><t>参数</t></is></c>',
+    '<c r="D2" t="inlineStr"><is><t>示例</t></is></c>',
+    '</row>',
+    '<row r="3">',
+    '<c r="A3" t="inlineStr"><is><t>端口链路</t></is></c>',
+    '<c r="B3" t="inlineStr"><is><t>port_diag</t></is></c>',
+    '<c r="C3" t="inlineStr"><is><t>show --slot &lt;id&gt;</t></is></c>',
+    '<c r="D3" t="inlineStr"><is><t>port_diag show --slot 1 --port 0</t></is></c>',
+    '</row>',
+    '<row r="4">',
+    '<c r="B4" t="inlineStr"><is><t>link_flap_ctl</t></is></c>',
+    '<c r="C4" t="inlineStr"><is><t>--bounce --count 3</t></is></c>',
+    '</row>',
+    '</sheetData>',
+    '<mergeCells count="1"><mergeCell ref="A3:A4"/></mergeCells>',
+    '</worksheet>',
+  ].join('')
+
+  const bannerXlsx = buildMinimalZip({
+    'xl/workbook.xml': '<workbook><sheets><sheet name="端口命令" sheetId="1" r:id="rId1"/></sheets></workbook>',
+    'xl/_rels/workbook.xml.rels': '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+    'xl/worksheets/sheet1.xml': bannerSheetXml,
+  })
+
+  const parsedBanner = parseXlsxBuffer(bannerXlsx)
+  assert.deepEqual(parsedBanner.sheets[0].headers, ['所属模块', '命令字', '参数', '示例'])
+  assert.equal(parsedBanner.sheets[0].rows.length, 2)
+  assert.equal(parsedBanner.sheets[0].rows[1].values['所属模块'], '端口链路')
+
+  // Save rows via extra (without pre-mapped command/scenario) -> inferReferenceFieldsFromRow extracts command & scenario!
+  const savedBannerRef = await pack.saveCommandReference({
+    id: 'port-cmd-dict',
+    title: '端口诊断字典',
+    entries: parsedBanner.sheets[0].rows.map(r => ({
+      row_index: r.row_index,
+      sheet: r.sheet,
+      extra: r.values,
+    })),
+  })
+  assert.equal(savedBannerRef.entries[0].command, 'port_diag show --slot 1 --port 0')
+  assert.equal(savedBannerRef.entries[0].scenario, '端口链路')
+  assert.equal(savedBannerRef.entries[1].command, 'link_flap_ctl --bounce --count 3')
+  assert.equal(savedBannerRef.entries[1].scenario, '端口链路')
+
+  // 2. Headerless CSV where Row 1 already contains CLI command
+  const headerlessCsv = parseSpreadsheetInput({
+    filename: 'raw-cmds.csv',
+    text: '查询会话状态,iscsiadm -m session -P 3\n扫描多路径设备,multipath -ll\n',
+  })
+  assert.equal(headerlessCsv.sheets[0].rows.length, 2)
+  const savedRawRef = await pack.saveCommandReference({
+    id: 'raw-host-cmds',
+    title: '主机侧无表头命令清单',
+    entries: headerlessCsv.sheets[0].rows.map(r => ({
+      row_index: r.row_index,
+      sheet: r.sheet,
+      extra: r.values,
+    })),
+  })
+  assert.equal(savedRawRef.entries[0].command, 'iscsiadm -m session -P 3')
+  assert.equal(savedRawRef.entries[0].scenario, '查询会话状态')
+
+  // 3. Markdown pipe table & freeform .txt/.sh command notes
+  const mdParsed = parseSpreadsheetInput({
+    filename: 'ops.md',
+    text: [
+      '## 缓存诊断',
+      '| 功能说明 | 命令字 | 示例 |',
+      '| --- | --- | --- |',
+      '| 查看写缓存水位 | `cache_adm` | `cache_adm water_level --ctrl 0` |',
+    ].join('\n'),
+  })
+  assert.equal(mdParsed.format, 'markdown')
+  assert.equal(mdParsed.sheets[0].name, '缓存诊断')
+  assert.equal(mdParsed.sheets[0].rows[0].values['命令字'], 'cache_adm')
+
+  const txtParsed = parseSpreadsheetInput({
+    filename: 'notes.txt',
+    text: [
+      '# 常用核验命令',
+      '// 查看阵列逻辑端口映射',
+      '$ array_cli show logical_port',
+      '命令字: fault_adm clear_all',
+    ].join('\n'),
+  })
+  assert.equal(txtParsed.format, 'text')
+  assert.equal(txtParsed.sheets[0].rows.length, 2)
+  assert.equal(txtParsed.sheets[0].rows[0].values['操作命令'], 'array_cli show logical_port')
+  assert.equal(txtParsed.sheets[0].rows[1].values['操作命令'], 'fault_adm clear_all')
+
+  // 4. Unspaced Chinese phrase retrieval matches Chinese command entries
+  const cjkQuery = await pack.queryCommandReferences({
+    keywords: ['控制器端口链路闪断后主机会话恢复验证'],
+    limit: 10,
+  })
+  assert.equal(cjkQuery.matched_entries.length >= 2, true)
+  assert.equal(cjkQuery.matched_entries[0].ref_id, 'port-cmd-dict')
+})
+
+test('KnowledgePack manuals/ overrides builtin presetProfiles by id, activates via always_on/detectedTools/keywords, and passes lint', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pv-manuals-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const pack = new KnowledgePack(root)
+
+  const builtinPresets = [
+    {
+      id: 'cli-interactive-base',
+      title: '内置交互 CLI 规范',
+      always_on: true,
+      summary: '内置默认摘要',
+      conventions: ['支持通过包装器单行发送命令'],
+    },
+    {
+      id: 'nic-card-tool',
+      title: '智能网卡诊断工具规范',
+      trigger_tools: ['nic_diag_v3', 'nic_diag_v2'],
+      summary: '按型号选用对应版本工具',
+      conventions: ['新卡使用 nic_diag_v3，旧卡使用 nic_diag_v2'],
+    },
+    {
+      id: 'unused-domain-tool',
+      title: '未命中工具规范',
+      trigger_tools: ['rare_tool_xyz'],
+      summary: '仅当探测到 rare_tool_xyz 时注入',
+      conventions: ['不应在未探测到时污染上下文'],
+    },
+  ]
+
+  // Local manual overrides builtin cli-interactive-base by id
+  await pack.saveManual({
+    id: 'cli-interactive-base',
+    title: '现场覆盖交互 CLI 规范',
+    always_on: true,
+    summary: '内网现场自定义摘要',
+    conventions: ['优先使用 wrapper --attach=*21 --cmd="..."'],
+    examples: ['wrapper --attach=*21 --cmd="dev show"'],
+  })
+
+  const lint = await pack.lint()
+  assert.equal(lint.ok, true, lint.errors.join('; '))
+  assert.equal((await pack.readManuals()).length, 1)
+
+  const ctx = await buildBatchKnowledgeContext({
+    packDir: root,
+    targets: [{ target_key: 'R-1', title: '网卡链路闪断验证' }],
+    presetProfiles: builtinPresets,
+    detectedTools: ['nic_diag_v3'],
+  })
+  assert.equal(ctx.domain_presets.length, 2)
+  const overridden = ctx.domain_presets.find(p => p.id === 'cli-interactive-base')
+  assert.equal(overridden.source, 'knowledge_pack')
+  assert.equal(overridden.summary, '内网现场自定义摘要')
+  const toolTriggered = ctx.domain_presets.find(p => p.id === 'nic-card-tool')
+  assert.equal(toolTriggered.source, 'builtin')
+  assert.equal(ctx.domain_presets.some(p => p.id === 'unused-domain-tool'), false)
+
+  // Works even without packDir when presetProfiles are provided
+  const presetOnlyCtx = await buildBatchKnowledgeContext({
+    packDir: '',
+    targets: [{ target_key: 'R-2', title: '通用核验' }],
+    presetProfiles: builtinPresets,
+    detectedTools: [],
+  })
+  assert.equal(presetOnlyCtx.domain_presets.length, 1)
+  assert.equal(presetOnlyCtx.domain_presets[0].id, 'cli-interactive-base')
+
+  const del = await pack.deleteManual('cli-interactive-base')
+  assert.equal(del.deleted, true)
+  assert.equal((await pack.readManuals()).length, 0)
+})
+

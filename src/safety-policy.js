@@ -15,18 +15,80 @@ const HARD_BLOCK_RULES = [
     reason: '禁止写入 /proc/sysrq-trigger 触发内核强制崩溃或重启',
   },
   {
-    code: 'PARTITION_TABLE_EDIT',
-    pattern: /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:fdisk|parted|gdisk|sfdisk)\b/i,
-    reason: '禁止使用分区表改写工具（fdisk/parted/gdisk/sfdisk）',
-  },
-  {
     code: 'SSHD_OR_PID1_KILL',
     pattern: /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:(?:pkill|killall)\b[^\n;&|]*\bsshd\b|systemctl\s+(?:stop|disable|mask)\s+sshd?\b|init\s+[06]\b|kill\s+(?:-[A-Z0-9]+\s+)*1(?:\s|$|[;&|]))/i,
     reason: '禁止终止 sshd 服务、PID 1 进程或切换 init 0/6',
   },
 ]
 
-const REBOOT_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:reboot|poweroff|halt|shutdown|systemctl\s+(?:reboot|poweroff|halt|kexec))\b/i
+function splitShellClauses(text) {
+  const s = String(text ?? '')
+  const clauses = []
+  let cur = ''
+  let inSingle = false
+  let inDouble = false
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i]
+    if (inSingle) {
+      cur += ch
+      if (ch === "'") inSingle = false
+      continue
+    }
+    if (inDouble) {
+      cur += ch
+      if (ch === '\\' && i + 1 < s.length) {
+        cur += s[i + 1]
+        i += 1
+        continue
+      }
+      if (ch === '"') inDouble = false
+      continue
+    }
+    if (ch === "'") {
+      inSingle = true
+      cur += ch
+    } else if (ch === '"') {
+      inDouble = true
+      cur += ch
+    } else if (
+      ch === ';'
+      || ch === '|'
+      || ch === '\n'
+      || (ch === '&' && s[i - 1] !== '>' && s[i + 1] !== '>')
+    ) {
+      if (cur.trim()) clauses.push(cur)
+      cur = ''
+    } else {
+      cur += ch
+    }
+  }
+  if (cur.trim()) clauses.push(cur)
+  return clauses
+}
+
+function hasMutatingPartitionCommand(text, depth = 0) {
+  const clauses = splitShellClauses(text)
+  for (const raw of clauses) {
+    if (depth < 2) {
+      const sub = /^\s*(?:sudo\s+)?(?:ba|da|z|k|a)?sh\s+-[A-Za-z]*c\s+(['"])([\s\S]*)\1\s*$/.exec(raw)
+      if (sub && hasMutatingPartitionCommand(sub[2], depth + 1)) return true
+    }
+    const m = /^\s*(?:\(\s*)*(?:sudo\s+)?(fdisk|parted|gdisk|sfdisk)\b(.*)$/i.exec(raw)
+    if (!m) continue
+    const tool = m[1].toLowerCase()
+    const rest = m[2] || ''
+    if ((tool === 'fdisk' || tool === 'gdisk') && /(?:^|\s)(?:-[A-Za-z]*l\b|--list\b)/.test(rest)) continue
+    if (tool === 'sfdisk' && /(?:^|\s)(?:-[A-Za-z]*[ldsvV]\b|--(?:list|dump|show-size|verify)\b)/.test(rest)) continue
+    if (tool === 'parted') {
+      if (/(?:^|\s)(?:-[A-Za-z]*l\b|--list\b)/.test(rest)) continue
+      if (/\bprint\b/i.test(rest) && !/\b(?:mklabel|mktable|mkpart|rm|resizepart|move|name|set|toggle|disk_set|disk_toggle)\b/i.test(rest)) continue
+    }
+    return true
+  }
+  return false
+}
+
+const REBOOT_RE = /^\s*(?:\(\s*)*(?:sudo\s+)?(?:reboot|poweroff|halt|shutdown|systemctl\s+(?:reboot|poweroff|halt|kexec))\b/i
 const IP_LINK_SET_DEV_FIRST_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:-[0-9a-zA-Z]+\s+)*(?:link|l)\s+set\s+(?:dev\s+)?(?!(?:up|down)\b)([A-Za-z0-9._:@-]+)\b/gi
 const IP_LINK_SET_DEV_ATTR_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:-[0-9a-zA-Z]+\s+)*(?:link|l)\s+set\b[^\n;&|]*\bdev\s+([A-Za-z0-9._:@-]+)\b/gi
 const IFCONFIG_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ifconfig\s+([A-Za-z0-9._:@-]+)\s+(?:[^\n;&|]*\b(?:down|up|del|add|netmask|mtu)\b|[0-9a-fA-F:./]+)/gi
@@ -36,20 +98,42 @@ const NMCLI_DEV_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?nmcli\s+(?:dev|device)
 const ETHTOOL_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ethtool\s+(?:-r|--reset|-s|-L|-G|-K)\s+([A-Za-z0-9._:@-]+)\b/g
 const TC_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?tc\s+(?:qdisc|class|filter)\s+(?:add|change|replace|del)\b[^\n;&|]*\bdev\s+([A-Za-z0-9._:@-]+)\b/gi
 
-const MGMT_IP_TRAFFIC_OR_FAULT_RE = /(?:^|\s|\()(?:sudo\s+)?(?:nvme\s+(?:connect|connect-all|discover)\b|iscsiadm\b|(?:iperf3?|netperf|hping3|sockperf|qperf)\b|ping6?\b[^\n;&|]*(?:\s-[A-Za-z]*f\b|\s-i\s*0(?:\.0+)?\b)|(?:iptables|ip6tables|nft)\b[^\n;&|]*\b(?:DROP|REJECT|drop|reject)\b)/i
+const MGMT_IP_TRAFFIC_OR_FAULT_RE = /(?:^|\s|\()(?:sudo\s+)?(?:nvme\s+(?:connect|connect-all|discover)\b|iscsiadm\b[^\n;&|]*(?:\bdiscovery\b|\s-[lLuU]\b|--login\b|--logout\b)|(?:iperf3?|netperf|hping3|sockperf|qperf)\b|ping6?\b[^\n;&|]*(?:\s-[A-Za-z]*f\b|\s-i\s*0(?:\.0+)?\b)|(?:iptables|ip6tables|nft)\b[^\n;&|]*\b(?:DROP|REJECT|drop|reject)\b)/i
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', '::1', '0.0.0.0', 'localhost'])
 
 const DD_OF_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?dd\b[^\n;&|]*\bof=([^\s;&|)'"]+)/gi
 const DISK_WIPE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:mkfs(?:\.[a-z0-9_]+)?|wipefs|blkdiscard)\b([^\n;&|]*)/gi
 
-const READONLY_MUTATION_PATTERNS = [
-  { pattern: REBOOT_RE, reason: '整机重启/关机属于变更操作' },
-  { pattern: /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:kill|pkill|killall)\b/i, reason: '进程信号/终止属于变更操作' },
-  { pattern: /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:systemctl|service)\s+(?:start|stop|restart|reload|kill)\b/i, reason: '服务启停属于变更操作' },
-  { pattern: /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:rm|mv|cp|chmod|chown|touch|mkdir|rmdir|truncate|dd|mkfs|wipefs|blkdiscard)\b/i, reason: '文件或块设备修改属于变更操作' },
-  { pattern: /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:nvme\s+(?:connect|disconnect|disconnect-all|format|sanitize|reset|subsystem-reset)|iscsiadm\b[^\n;&|]*(?:\s-[lu]\b|--login|--logout))/i, reason: '存储会话挂载/断开/格式化属于变更操作' },
-  { pattern: /(?:^|[;&|(\n]\s*)(?:sudo\s+)?fio\b[^\n;&|]*--rw=(?:write|randwrite|rw|randrw|trim|trimwrite)\b/i, reason: '写模式 fio 打流属于变更操作' },
-]
+function stripQuotedLiterals(text) {
+  let out = ''
+  let inSingle = false
+  let inDouble = false
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i]
+    if (inSingle) {
+      if (ch === "'") inSingle = false
+      continue
+    }
+    if (inDouble) {
+      if (ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === '"') inDouble = false
+      continue
+    }
+    if (ch === "'") {
+      inSingle = true
+      out += "''"
+    } else if (ch === '"') {
+      inDouble = true
+      out += '""'
+    } else {
+      out += ch
+    }
+  }
+  return out
+}
 
 function stripSafeRedirects(command) {
   return command
@@ -59,17 +143,107 @@ function stripSafeRedirects(command) {
 }
 
 function hasFileWriteRedirection(command) {
-  const cleaned = stripSafeRedirects(command)
-  if (/(?:^|[^0-9<>])>>?\s*[^\s>&|;)]/.test(cleaned)) return true
-  if (/\|\s*(?:sudo\s+)?tee\b(?!\s+(?:-a\s+)?(?:\/dev\/null|\/(?:tmp|dev\/shm)\/[^\s;&|)'"]*)\b)/i.test(cleaned)) return true
+  let cleaned = stripSafeRedirects(command)
+    .replace(/\[\[[\s\S]*?\]\]/g, ' ')
+    .replace(/\(\([\s\S]*?\)\)/g, ' ')
+  const invokesSubshellCmd = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:ba|da|z|k|a)?sh\s+-[A-Za-z]*c\b/.test(cleaned)
+  if (!invokesSubshellCmd) {
+    cleaned = stripQuotedLiterals(cleaned)
+  }
+  if (/(?<![0-9<>=-])>>?(?![>=])\s*[^\s>&|;)]/.test(cleaned)) return true
+  if (/\|\s*(?:sudo\s+)?tee\b(?!\s+(?:-a\s+)?['"]?(?:\/dev\/null|\/(?:tmp|dev\/shm)(?:\/[^\s;&|)'"]*)?)(?:['"]|\s|$))/i.test(cleaned)) return true
   return false
 }
 
-function isScratchOnlyFileMutation(command) {
-  const m = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:rm|mv|cp|chmod|chown|touch|mkdir|rmdir|truncate)\b([^\n;&|]*)/i.exec(command)
-  if (!m) return false
-  const paths = String(m[1] || '').trim().split(/\s+/).filter(tok => tok && !tok.startsWith('-'))
-  return paths.length > 0 && paths.every(p => /^['"]?\/(?:tmp|dev\/shm)(?:\/|$)/.test(p))
+function isScratchPathToken(token) {
+  return /^['"]?\/(?:tmp|dev\/shm)(?:\/|['"]?$)/.test(String(token || '').trim())
+}
+
+function isScratchOnlyFileClause(clause) {
+  const m = /^\s*(?:\(\s*)*(?:sudo\s+)?(rm|mv|cp|chmod|chown|touch|mkdir|rmdir|truncate)\b(.*)$/i.exec(clause)
+  if (!m) return true
+  const verb = m[1].toLowerCase()
+  const tokens = String(m[2] || '').trim().split(/\s+/).filter(Boolean)
+  const paths = []
+  let targetDir = ''
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i]
+    if (tok === '--') {
+      paths.push(...tokens.slice(i + 1))
+      break
+    }
+    if ((verb === 'cp' || verb === 'mv') && (tok === '-t' || tok === '--target-directory')) {
+      targetDir = tokens[i + 1] || ''
+      i += 1
+      continue
+    }
+    if ((verb === 'cp' || verb === 'mv') && tok.startsWith('--target-directory=')) {
+      targetDir = tok.slice('--target-directory='.length)
+      continue
+    }
+    if (tok.startsWith('-')) continue
+    // chmod/chown first non-flag token is mode/owner (e.g. 0644, +x, root:root)
+    if ((verb === 'chmod' || verb === 'chown') && paths.length === 0 && !tok.includes('/')) continue
+    if (verb === 'truncate' && tok === '-s') { i += 1; continue }
+    paths.push(tok)
+  }
+  if (verb === 'cp') {
+    if (targetDir) return isScratchPathToken(targetDir)
+    return paths.length >= 2 && isScratchPathToken(paths[paths.length - 1])
+  }
+  if (targetDir && !isScratchPathToken(targetDir)) return false
+  return paths.length > 0 && paths.every(isScratchPathToken)
+}
+
+function checkReadonlyClauseMutations(text, depth = 0) {
+  const clauses = splitShellClauses(text)
+  for (const clause of clauses) {
+    const trimmed = clause.trim()
+    if (!trimmed || trimmed.startsWith('#')) continue
+    if (depth < 2) {
+      const sub = /^\s*(?:sudo\s+)?(?:ba|da|z|k|a)?sh\s+-[A-Za-z]*c\s+(['"])([\s\S]*)\1\s*$/.exec(trimmed)
+      if (sub) {
+        const innerReason = checkReadonlyClauseMutations(sub[2], depth + 1)
+        if (innerReason) return innerReason
+      }
+    }
+    if (REBOOT_RE.test(trimmed)) return '整机重启/关机属于变更操作'
+    if (/^\s*(?:\(\s*)*(?:sudo\s+)?(?:pkill|killall)\b/i.test(trimmed)) {
+      return '进程信号/终止属于变更操作'
+    }
+    if (/^\s*(?:\(\s*)*(?:sudo\s+)?kill\b/i.test(trimmed)) {
+      if (!/^\s*(?:\(\s*)*(?:sudo\s+)?kill\s+(?:-0|-s\s+0)\b/i.test(trimmed)) {
+        return '进程信号/终止属于变更操作'
+      }
+    }
+    if (/^\s*(?:\(\s*)*(?:sudo\s+)?(?:systemctl|service)\s+(?:start|stop|restart|reload|kill)\b/i.test(trimmed)) {
+      return '服务启停属于变更操作'
+    }
+    if (/^\s*(?:\(\s*)*(?:sudo\s+)?(?:nvme\s+(?:connect|disconnect|disconnect-all|format|sanitize|reset|subsystem-reset)|iscsiadm\b.*(?:\s-[lu]\b|--login|--logout))/i.test(trimmed)) {
+      return '存储会话挂载/断开/格式化属于变更操作'
+    }
+    if (/^\s*(?:\(\s*)*(?:sudo\s+)?fio\b.*--rw=(?:write|randwrite|rw|randrw|trim|trimwrite)\b/i.test(trimmed)) {
+      return '写模式 fio 打流属于变更操作'
+    }
+    if (/^\s*(?:\(\s*)*(?:sudo\s+)?(?:mkfs(?:\.[a-z0-9_]+)?|wipefs|blkdiscard)\b/i.test(trimmed)) {
+      return '文件或块设备修改属于变更操作'
+    }
+    if (/^\s*(?:\(\s*)*(?:sudo\s+)?dd\b/i.test(trimmed)) {
+      const ofMatch = /\bof=([^\s'"]+|'[^']*'|"[^"]*")/i.exec(trimmed)
+      if (ofMatch) {
+        const dest = ofMatch[1].replace(/^['"]|['"]$/g, '')
+        if (dest !== '/dev/null' && !isScratchPathToken(dest)) {
+          return '文件或块设备修改属于变更操作'
+        }
+      }
+    }
+    if (/^\s*(?:\(\s*)*(?:sudo\s+)?(?:rm|mv|cp|chmod|chown|touch|mkdir|rmdir|truncate)\b/i.test(trimmed)) {
+      if (!isScratchOnlyFileClause(trimmed)) {
+        return '文件或块设备修改属于变更操作'
+      }
+    }
+  }
+  return ''
 }
 
 function normalizeNicName(raw) {
@@ -127,6 +301,21 @@ function matchesIpAddrOrRouteMutate(text, escapedIp) {
   ).test(text)
 }
 
+const CLAUSE_REBOOT_RE = /^\s*(?:\(\s*)*(?:sudo\s+)?(?:reboot|poweroff|halt|shutdown|systemctl\s+(?:reboot|poweroff|halt|kexec))\b/i
+
+function hasRebootClause(clauses, depth = 0) {
+  for (const raw of clauses) {
+    const trimmed = raw.trim()
+    if (!trimmed) continue
+    if (CLAUSE_REBOOT_RE.test(trimmed)) return true
+    if (depth < 2) {
+      const sub = /^\s*(?:sudo\s+)?(?:ba|da|z|k|a)?sh\s+-[A-Za-z]*c\s+(['"])([\s\S]*)\1\s*$/.exec(trimmed)
+      if (sub && hasRebootClause(splitShellClauses(sub[2]), depth + 1)) return true
+    }
+  }
+  return false
+}
+
 function checkProtectedBoundaries(text, node, topology) {
   const mgmtNics = new Set((node?.protected?.mgmt_nics || []).map(normalizeNicName).filter(Boolean))
   const dataNics = new Set((node?.test_resources?.data_nics || []).map(normalizeNicName).filter(Boolean))
@@ -137,8 +326,9 @@ function checkProtectedBoundaries(text, node, topology) {
   )
   const dataIps = new Set((node?.test_resources?.data_ips || []).map(v => String(v || '').trim()).filter(Boolean))
   const bootDisks = new Set(node?.protected?.boot_disks || [])
+  const clauses = splitShellClauses(text)
 
-  if (REBOOT_RE.test(text)) {
+  if (hasRebootClause(clauses)) {
     if (node?.role === 'jump' || node?.test_resources?.allow_reboot !== true) {
       return {
         blocked: true,
@@ -167,7 +357,6 @@ function checkProtectedBoundaries(text, node, topology) {
   }
 
   const allMgmtIps = collectAllMgmtIps(node, topology)
-  const clauses = text.split(/[;&|\n]+/)
   for (const ip of allMgmtIps) {
     const escapedIp = escapeRegex(ip)
     if (matchesIpAddrOrRouteMutate(text, escapedIp)) {
@@ -226,11 +415,20 @@ function checkProtectedBoundaries(text, node, topology) {
   return { blocked: false, code: 'OK', reason: '' }
 }
 
+const READONLY_HTTP_POST_RE = /\/(?:query|search|list|get|show|status|health|graphql(?:[-_]query)?|login|auth|sessions?)(?:\/|$|\?)/i
+
 export function evaluateCommandSafety(command, { phase = 'armed', node = null, topology = null } = {}) {
   const text = String(command ?? '')
   for (const rule of HARD_BLOCK_RULES) {
     if (rule.pattern.test(text)) {
       return { blocked: true, code: rule.code, reason: rule.reason }
+    }
+  }
+  if (hasMutatingPartitionCommand(text)) {
+    return {
+      blocked: true,
+      code: 'PARTITION_TABLE_EDIT',
+      reason: '禁止使用分区表改写工具（fdisk/parted/gdisk/sfdisk 仅允许 -l 只读查看）',
     }
   }
 
@@ -249,14 +447,12 @@ export function evaluateCommandSafety(command, { phase = 'armed', node = null, t
         reason: '当前处于 PROBE_READONLY 物理只读阶段，禁止修改网卡状态；请先调用 register-cleanup 登记对偶恢复命令解锁 ARMED 阶段',
       }
     }
-    for (const item of READONLY_MUTATION_PATTERNS) {
-      if (item.pattern.test(text)) {
-        if (item.reason === '文件或块设备修改属于变更操作' && isScratchOnlyFileMutation(text)) continue
-        return {
-          blocked: true,
-          code: 'PHASE_READONLY_LOCKED',
-          reason: `当前处于 PROBE_READONLY 物理只读阶段（${item.reason}）；请先调用 register-cleanup 登记对偶恢复命令解锁 ARMED 阶段`,
-        }
+    const roReason = checkReadonlyClauseMutations(text)
+    if (roReason) {
+      return {
+        blocked: true,
+        code: 'PHASE_READONLY_LOCKED',
+        reason: `当前处于 PROBE_READONLY 物理只读阶段（${roReason}）；请先调用 register-cleanup 登记对偶恢复命令解锁 ARMED 阶段`,
       }
     }
     if (hasFileWriteRedirection(text)) {
@@ -284,7 +480,10 @@ export function evaluateHttpSafety({ method = 'GET', path: reqPath = '/' } = {},
   if (phase === 'probe_readonly') {
     if (['GET', 'HEAD', 'OPTIONS'].includes(verb)) return { blocked: false, code: 'OK', reason: '' }
     const readonlyPosts = node?.http?.allow_readonly_post_paths || []
-    if (verb === 'POST' && readonlyPosts.some(prefix => cleanPath === prefix || cleanPath.startsWith(prefix))) {
+    if (
+      verb === 'POST'
+      && (READONLY_HTTP_POST_RE.test(cleanPath) || readonlyPosts.some(prefix => cleanPath === prefix || cleanPath.startsWith(prefix)))
+    ) {
       return { blocked: false, code: 'OK', reason: '' }
     }
     return {

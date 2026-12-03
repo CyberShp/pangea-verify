@@ -3,6 +3,7 @@ import { appendFile, mkdir, readFile, readdir, rename, unlink, writeFile } from 
 import { createHash, randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { extractEnvironmentLiterals, NODE_ROLES } from './topology.js'
+import { looksLikeCliCell } from './spreadsheet.js'
 
 const CARD_ID_RE = /^[a-z0-9][a-z0-9._-]*$/
 const ADAPTER_ID_RE = /^[a-z0-9][a-z0-9._-]*$/
@@ -202,6 +203,186 @@ function redactIpv4InText(text, warnings, rowLabel) {
   return redacted
 }
 
+const EXTRA_CMD_KEY_RE = /(?:命令字|命令|指令|子命令|语法|用法|调用|脚本|动作|cli|cmd|command|syntax|usage|exec|action)/i
+const EXTRA_EXAMPLE_KEY_RE = /(?:示例|样例|例子|sample|example)/i
+const EXTRA_PARAM_KEY_RE = /(?:参数|选项|param|arg|option|flag)/i
+const EXTRA_SCENARIO_KEY_RE = /(?:场景|功能|操作项|操作|名称|标题|模块|分类|用途|目的|scenario|title|name|feature|module|category)/i
+const EXTRA_TARGET_KEY_RE = /(?:节点|位置|角色|执行端|目标端|target|role|node)/i
+const EXTRA_EXPECTED_KEY_RE = /(?:预期|回显|输出|结果|判据|验证|expect|output|verify)/i
+const EXTRA_CLEANUP_KEY_RE = /(?:清理|恢复|回退|还原|cleanup|restore|rollback)/i
+
+function inferReferenceFieldsFromRow(item, extraRaw) {
+  let scenario = cleanText(item.scenario)
+  let command = cleanText(item.command)
+  let targetHint = cleanText(item.target_hint)
+  const precondition = cleanText(item.precondition)
+  let expected = cleanText(item.expected)
+  let cleanup = cleanText(item.cleanup)
+  const notes = cleanText(item.notes)
+
+  const extraEntries = Object.entries(extraRaw || {})
+    .map(([k, v]) => [cleanText(k), cleanText(v)])
+    .filter(([k, v]) => k && v)
+
+  const consumedKeys = new Set()
+  const cmdParts = []
+  const exampleParts = []
+  const paramParts = []
+  const scenarioParts = []
+
+  for (const [key, val] of extraEntries) {
+    const cleanKey = key.replace(/[\s*`（）()【】[\]:：]+/g, '')
+    if (EXTRA_EXAMPLE_KEY_RE.test(cleanKey)) {
+      exampleParts.push({ key, val })
+    } else if (EXTRA_CMD_KEY_RE.test(cleanKey)) {
+      cmdParts.push({ key, val })
+    } else if (EXTRA_PARAM_KEY_RE.test(cleanKey)) {
+      paramParts.push({ key, val })
+    } else if (!scenario && EXTRA_SCENARIO_KEY_RE.test(cleanKey)) {
+      scenarioParts.push({ key, val })
+    } else if (!targetHint && EXTRA_TARGET_KEY_RE.test(cleanKey) && val.length <= 40) {
+      targetHint = val
+      consumedKeys.add(key)
+    } else if (!expected && EXTRA_EXPECTED_KEY_RE.test(cleanKey)) {
+      expected = val
+      consumedKeys.add(key)
+    } else if (!cleanup && EXTRA_CLEANUP_KEY_RE.test(cleanKey)) {
+      cleanup = val
+      consumedKeys.add(key)
+    }
+  }
+
+  if (!scenario && scenarioParts.length > 0) {
+    scenario = scenarioParts.map(p => p.val).join(' · ')
+    for (const p of scenarioParts) consumedKeys.add(p.key)
+  }
+
+  if (!command) {
+    if (cmdParts.length > 0) {
+      const baseCmd = cmdParts.map(p => p.val).join(' ')
+      for (const p of cmdParts) consumedKeys.add(p.key)
+      const isBareToken = !/\s/.test(baseCmd)
+      if (isBareToken && exampleParts.length > 0 && looksLikeCliCell(exampleParts[0].val)) {
+        command = exampleParts[0].val.includes(baseCmd)
+          ? exampleParts[0].val
+          : `${baseCmd}（示例: ${exampleParts[0].val}）`
+        consumedKeys.add(exampleParts[0].key)
+      } else if (isBareToken && paramParts.length > 0) {
+        command = `${baseCmd} ${paramParts[0].val}`.trim()
+        consumedKeys.add(paramParts[0].key)
+      } else {
+        command = baseCmd
+      }
+    } else if (exampleParts.length > 0 && exampleParts.some(p => looksLikeCliCell(p.val) || /\s/.test(p.val))) {
+      const chosen = exampleParts.find(p => looksLikeCliCell(p.val)) || exampleParts[0]
+      command = chosen.val
+      consumedKeys.add(chosen.key)
+    } else {
+      // Unlabeled / headerless columns (e.g. 列1, 列2): pick CLI-like cell automatically
+      const cliCandidate = extraEntries.find(([, val]) => looksLikeCliCell(val))
+      if (cliCandidate) {
+        command = cliCandidate[1]
+        consumedKeys.add(cliCandidate[0])
+        if (!scenario) {
+          const descCandidate = extraEntries.find(([k, val]) => !consumedKeys.has(k) && !looksLikeCliCell(val) && val.length <= 80)
+          if (descCandidate) {
+            scenario = descCandidate[1]
+            consumedKeys.add(descCandidate[0])
+          }
+        }
+      }
+    }
+  } else if (!/\s/.test(command) && exampleParts.length > 0 && looksLikeCliCell(exampleParts[0].val)) {
+    // Bare command word in `command` + full CLI invocation in `示例`
+    if (exampleParts[0].val.includes(command)) {
+      command = exampleParts[0].val
+    } else {
+      command = `${command}（示例: ${exampleParts[0].val}）`
+    }
+    consumedKeys.add(exampleParts[0].key)
+  } else if (!/\s/.test(command) && paramParts.length > 0) {
+    command = `${command} ${paramParts[0].val}`.trim()
+    consumedKeys.add(paramParts[0].key)
+  }
+
+  const remainingExtra = {}
+  for (const [k, v] of extraEntries) {
+    if (!consumedKeys.has(k)) remainingExtra[k] = v
+  }
+
+  return {
+    scenario,
+    command,
+    target_hint: targetHint,
+    precondition,
+    expected,
+    cleanup,
+    notes,
+    extra: remainingExtra,
+  }
+}
+
+const ASCII_STOP_WORDS = new Set([
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'into', 'when', 'after', 'before',
+  'risk', 'case', 'unit', 'test', 'src', 'file', 'line', 'item', 'http', 'https', 'true', 'false', 'null',
+])
+
+const CJK_STOP_WORDS = new Set([
+  '风险', '问题', '异常', '故障', '错误', '测试', '用例', '验证', '核验', '检查', '确认', '观察',
+  '情况', '场景', '导致', '出现', '发生', '进行', '执行', '处理', '操作', '结果', '状态', '是否',
+  '可能', '存在', '缺少', '未在', '没有', '通过', '使用', '当前', '目标', '系统', '模块', '功能',
+])
+
+export function extractReferenceSearchTerms(keywords) {
+  const rawList = Array.isArray(keywords) ? keywords : [keywords]
+  const weights = new Map()
+  const addTerm = (term, weight) => {
+    const t = String(term || '').trim().toLowerCase()
+    if (t.length < 2) return
+    const prev = weights.get(t) || 0
+    if (weight > prev) weights.set(t, weight)
+  }
+
+  for (const raw of rawList) {
+    const text = String(raw ?? '').toLowerCase()
+    if (!text) continue
+
+    // 1. ASCII / CLI / identifier tokens + snake/kebab sub-tokens
+    for (const m of text.matchAll(/[a-z0-9][a-z0-9._-]{1,}/g)) {
+      const full = m[0].replace(/^[._-]+|[._-]+$/g, '')
+      if (full.length >= 2 && !/^\d+$/.test(full) && !ASCII_STOP_WORDS.has(full)) {
+        addTerm(full, 4)
+      }
+      for (const part of full.split(/[._-]+/)) {
+        if (part.length >= 2 && !/^\d+$/.test(part) && !ASCII_STOP_WORDS.has(part)) {
+          addTerm(part, 2.5)
+        }
+      }
+    }
+
+    // 2. CJK phrases + 2/3-gram sliding windows so unspaced Chinese titles match Chinese command sheets
+    for (const m of text.matchAll(/[\u4e00-\u9fff]{2,}/g)) {
+      const run = m[0]
+      const segments = run.split(/[的了在与和或及当时后前中下上对将把被向从为是有无不未已会可能若则因而且之于]+/).filter(Boolean)
+      for (const seg of segments) {
+        if (seg.length >= 2 && seg.length <= 5 && !CJK_STOP_WORDS.has(seg)) {
+          addTerm(seg, 3.5)
+        }
+        for (let i = 0; i <= seg.length - 3; i += 1) {
+          const tri = seg.slice(i, i + 3)
+          if (!CJK_STOP_WORDS.has(tri)) addTerm(tri, 2.5)
+        }
+        for (let i = 0; i <= seg.length - 2; i += 1) {
+          const bi = seg.slice(i, i + 2)
+          if (!CJK_STOP_WORDS.has(bi)) addTerm(bi, 1.5)
+        }
+      }
+    }
+  }
+
+  return [...weights.entries()].map(([term, weight]) => ({ term, weight }))
+}
+
 export function validateCommandReference(rawRef, { sanitizeIps = false } = {}) {
   if (!rawRef || typeof rawRef !== 'object' || Array.isArray(rawRef)) {
     return { ok: false, error: '操作命令参考表必须是 JSON 对象' }
@@ -229,15 +410,16 @@ export function validateCommandReference(rawRef, { sanitizeIps = false } = {}) {
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue
     const rowLabel = `${cleanText(item.sheet) || 'Sheet1'} 第 ${item.row_index ?? (i + 1)} 行`
     const extraRaw = item.extra && typeof item.extra === 'object' && !Array.isArray(item.extra) ? item.extra : {}
+    const inferred = inferReferenceFieldsFromRow(item, extraRaw)
     const fieldsToInspect = [
-      cleanText(item.scenario),
-      cleanText(item.command),
-      cleanText(item.target_hint),
-      cleanText(item.precondition),
-      cleanText(item.expected),
-      cleanText(item.cleanup),
-      cleanText(item.notes),
-      ...Object.values(extraRaw).map(cleanText),
+      inferred.scenario,
+      inferred.command,
+      inferred.target_hint,
+      inferred.precondition,
+      inferred.expected,
+      inferred.cleanup,
+      inferred.notes,
+      ...Object.values(inferred.extra).map(cleanText),
     ].filter(Boolean)
     if (fieldsToInspect.length === 0) continue
 
@@ -254,7 +436,7 @@ export function validateCommandReference(rawRef, { sanitizeIps = false } = {}) {
     }
 
     const extra = {}
-    for (const [k, v] of Object.entries(extraRaw)) {
+    for (const [k, v] of Object.entries(inferred.extra)) {
       const ck = cleanText(k)
       const cv = maybeRedact(v)
       if (ck && cv) extra[ck] = cv
@@ -263,14 +445,14 @@ export function validateCommandReference(rawRef, { sanitizeIps = false } = {}) {
     entries.push({
       row_index: Number.isInteger(item.row_index) ? item.row_index : (i + 1),
       sheet: cleanText(item.sheet) || 'Sheet1',
-      scenario: maybeRedact(item.scenario),
-      command: maybeRedact(item.command),
-      target_hint: cleanText(item.target_hint),
-      precondition: maybeRedact(item.precondition),
-      expected: maybeRedact(item.expected),
-      cleanup: maybeRedact(item.cleanup),
+      scenario: maybeRedact(inferred.scenario),
+      command: maybeRedact(inferred.command),
+      target_hint: cleanText(inferred.target_hint),
+      precondition: maybeRedact(inferred.precondition),
+      expected: maybeRedact(inferred.expected),
+      cleanup: maybeRedact(inferred.cleanup),
       topology_tags: cleanStringList(item.topology_tags),
-      notes: maybeRedact(item.notes),
+      notes: maybeRedact(inferred.notes),
       ...(Object.keys(extra).length ? { extra } : {}),
     })
   }
@@ -305,6 +487,44 @@ export function validateCommandReference(rawRef, { sanitizeIps = false } = {}) {
   }
 }
 
+export function validateDomainManual(rawManual) {
+  if (!rawManual || typeof rawManual !== 'object') {
+    return { ok: false, error: '先验手册必须是 JSON 对象' }
+  }
+  const id = cleanText(rawManual.id)
+  if (!REF_ID_RE.test(id)) {
+    return { ok: false, error: `无效的先验手册 id「${id || ''}」（仅允许小写字母、数字、点、连字符或下划线）` }
+  }
+  const title = cleanText(rawManual.title)
+  const summary = cleanText(rawManual.summary)
+  const conventions = cleanStringList(rawManual.conventions)
+  const examples = cleanStringList(rawManual.examples)
+  if (!title) return { ok: false, error: '先验手册缺少 title' }
+  if (!summary && conventions.length === 0 && examples.length === 0) {
+    return { ok: false, error: '先验手册必须至少包含 summary、conventions 或 examples 之一' }
+  }
+  const triggerTools = cleanStringList(rawManual.trigger_tools)
+  const topologyTags = cleanStringList(rawManual.topology_tags)
+  const environmentScope = cleanText(rawManual.environment_scope)
+  const notes = cleanText(rawManual.notes)
+  return {
+    ok: true,
+    value: {
+      schema_version: 1,
+      id,
+      title,
+      ...(summary ? { summary } : {}),
+      ...(triggerTools.length ? { trigger_tools: triggerTools } : {}),
+      ...(rawManual.always_on === true ? { always_on: true } : {}),
+      ...(conventions.length ? { conventions } : {}),
+      ...(examples.length ? { examples } : {}),
+      ...(topologyTags.length ? { topology_tags: topologyTags } : {}),
+      ...(environmentScope ? { environment_scope: environmentScope } : {}),
+      ...(notes ? { notes } : {}),
+    },
+  }
+}
+
 export class KnowledgePack {
   constructor(packDir) {
     if (!packDir) throw new Error('KnowledgePack 目录路径不能为空')
@@ -331,12 +551,18 @@ export class KnowledgePack {
     return path.join(this.root, 'references', `${refId}.json`)
   }
 
+  manualPath(manualId) {
+    if (!REF_ID_RE.test(manualId || '')) throw new Error(`无效的先验手册 id：${manualId}`)
+    return path.join(this.root, 'manuals', `${manualId}.json`)
+  }
+
   async ensureLayout() {
     await Promise.all([
       mkdir(path.join(this.root, 'cards', 'drafts'), { recursive: true }),
       mkdir(path.join(this.root, 'cards', 'verified'), { recursive: true }),
       mkdir(path.join(this.root, 'cards', 'attested'), { recursive: true }),
       mkdir(path.join(this.root, 'references'), { recursive: true }),
+      mkdir(path.join(this.root, 'manuals'), { recursive: true }),
       mkdir(path.join(this.root, 'topo-adapters'), { recursive: true }),
       mkdir(path.join(this.root, 'code-maps'), { recursive: true }),
       mkdir(path.join(this.root, 'feedback'), { recursive: true }),
@@ -389,6 +615,55 @@ export class KnowledgePack {
       } catch {}
     }
     return out.sort((a, b) => String(a.id || '').localeCompare(String(b.id || '')))
+  }
+
+  async readManuals() {
+    const dir = path.join(this.root, 'manuals')
+    let entries
+    try {
+      entries = await readdir(dir, { withFileTypes: true })
+    } catch (error) {
+      if (error?.code === 'ENOENT') return []
+      throw error
+    }
+    const out = []
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue
+      try {
+        const parsed = JSON.parse(await readFile(path.join(dir, entry.name), 'utf8'))
+        const checked = validateDomainManual(parsed)
+        if (checked.ok) out.push(checked.value)
+      } catch {}
+    }
+    return out.sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  async saveManual(rawManual) {
+    await this.ensureLayout()
+    const checked = validateDomainManual(rawManual)
+    if (!checked.ok) {
+      const err = new Error(checked.error)
+      err.code = 'INVALID_DOMAIN_MANUAL'
+      throw err
+    }
+    const record = {
+      ...checked.value,
+      updated_at: new Date().toISOString(),
+    }
+    await writeAtomicJson(this.manualPath(record.id), record)
+    return record
+  }
+
+  async deleteManual(manualId) {
+    const file = this.manualPath(manualId)
+    let removed = false
+    try {
+      await unlink(file)
+      removed = true
+    } catch (error) {
+      if (error?.code !== 'ENOENT') throw error
+    }
+    return { deleted: removed, id: manualId }
   }
 
   async rebuildCatalog() {
@@ -520,15 +795,10 @@ export class KnowledgePack {
     return { deleted: removed, id: refId }
   }
 
-  async queryCommandReferences({ keywords = [], topologyTags = [], limit = 25 } = {}) {
+  async queryCommandReferences({ keywords = [], topologyTags = [], limit = 40 } = {}) {
     const refs = await this.readCommandReferences()
     if (!refs.length) return { sheets: [], matched_entries: [] }
-    const tokens = [...new Set(
-      (Array.isArray(keywords) ? keywords : [keywords])
-        .flatMap(item => String(item ?? '').toLowerCase().split(/[\s,，、;；/|()（）[\]【】:：]+/))
-        .map(t => t.trim())
-        .filter(t => t.length >= 2),
-    )]
+    const searchTerms = extractReferenceSearchTerms(keywords)
     const envTags = new Set(
       (Array.isArray(topologyTags) ? topologyTags : [])
         .map(t => cleanText(t).toLowerCase())
@@ -548,19 +818,22 @@ export class KnowledgePack {
     const scored = []
     for (const ref of refs) {
       const sheetTags = (ref.topology_tags || []).map(t => t.toLowerCase())
-      const sheetTagBoost = envTags.size > 0 && sheetTags.some(t => envTags.has(t)) ? 5 : 0
+      const sheetTagBoost = envTags.size > 0 && sheetTags.some(t => envTags.has(t)) ? 6 : 0
       const sheetHay = `${ref.title || ''} ${ref.environment_scope || ''} ${sheetTags.join(' ')}`.toLowerCase()
       for (const entry of ref.entries || []) {
         const entryTags = (entry.topology_tags || []).map(t => t.toLowerCase())
-        const entryTagBoost = envTags.size > 0 && entryTags.some(t => envTags.has(t)) ? 5 : 0
+        const entryTagBoost = envTags.size > 0 && entryTags.some(t => envTags.has(t)) ? 6 : 0
         const extraText = entry.extra ? Object.entries(entry.extra).map(([k, v]) => `${k} ${v}`).join(' ') : ''
-        const hay = `${sheetHay} ${entry.sheet || ''} ${entry.scenario || ''} ${entry.command || ''} ${entry.target_hint || ''} ${entry.precondition || ''} ${entry.expected || ''} ${entry.notes || ''} ${entryTags.join(' ')} ${extraText}`.toLowerCase()
-        let score = sheetTagBoost + entryTagBoost
-        for (const tok of tokens) {
-          if (hay.includes(tok)) score += 2
+        const cmdLower = String(entry.command || '').toLowerCase()
+        const hay = `${sheetHay} ${entry.sheet || ''} ${entry.scenario || ''} ${cmdLower} ${entry.target_hint || ''} ${entry.precondition || ''} ${entry.expected || ''} ${entry.notes || ''} ${entryTags.join(' ')} ${extraText}`.toLowerCase()
+        let score = sheetTagBoost + entryTagBoost + (cmdLower ? 0.5 : 0)
+        for (const { term, weight } of searchTerms) {
+          if (cmdLower && cmdLower.includes(term)) score += weight * 1.4
+          else if (hay.includes(term)) score += weight
         }
         scored.push({
           score,
+          group_key: `${ref.id}::${entry.sheet || 'Sheet1'}`,
           ref_id: ref.id,
           ref_title: ref.title,
           ...(ref.environment_scope ? { environment_scope: ref.environment_scope } : {}),
@@ -571,8 +844,39 @@ export class KnowledgePack {
     }
 
     scored.sort((a, b) => b.score - a.score || a.ref_id.localeCompare(b.ref_id) || (a.entry.row_index - b.entry.row_index))
-    const maxItems = Math.max(1, Math.min(Number(limit) || 25, 50))
-    const matched = scored.slice(0, maxItems).map(item => ({
+    const maxItems = Math.max(1, Math.min(Number(limit) || 40, 100))
+
+    // Balance multi-sheet coverage when zero-keyword or tied scores occur so one large sheet doesn't starve others
+    const selected = []
+    if (scored.length <= maxItems) {
+      selected.push(...scored)
+    } else {
+      const positive = scored.filter(item => item.score > 1)
+      if (positive.length >= maxItems) {
+        selected.push(...positive.slice(0, maxItems))
+      } else {
+        const usedSet = new Set(positive)
+        selected.push(...positive)
+        const buckets = new Map()
+        for (const item of scored) {
+          if (usedSet.has(item)) continue
+          if (!buckets.has(item.group_key)) buckets.set(item.group_key, [])
+          buckets.get(item.group_key).push(item)
+        }
+        let progressed = true
+        while (selected.length < maxItems && progressed) {
+          progressed = false
+          for (const queue of buckets.values()) {
+            if (queue.length > 0 && selected.length < maxItems) {
+              selected.push(queue.shift())
+              progressed = true
+            }
+          }
+        }
+      }
+    }
+
+    const matched = selected.map(item => ({
       ref_id: item.ref_id,
       ref_title: item.ref_title,
       ...(item.topology_tags.length ? { topology_tags: item.topology_tags } : {}),
@@ -836,6 +1140,12 @@ export class KnowledgePack {
       try { ref = JSON.parse(await readFile(full, 'utf8')) } catch { errors.push(`操作命令参考表 JSON 损坏：${rel}`); return }
       const checked = validateCommandReference(ref, { sanitizeIps: false })
       if (!checked.ok) errors.push(`操作命令参考表「${rel}」校验失败：${checked.error}`)
+    })
+    await checkDirFiles('manuals', '.json', REF_ID_RE, async (full, rel) => {
+      let manual
+      try { manual = JSON.parse(await readFile(full, 'utf8')) } catch { errors.push(`先验手册 JSON 损坏：${rel}`); return }
+      const checked = validateDomainManual(manual)
+      if (!checked.ok) errors.push(`先验手册「${rel}」校验失败：${checked.error}`)
     })
     await checkDirFiles('feedback', '.jsonl', CARD_ID_RE, async (full, rel) => {
       const raw = await readFile(full, 'utf8')
