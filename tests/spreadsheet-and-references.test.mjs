@@ -132,30 +132,24 @@ test('parseXlsxBuffer, parseDelimitedTable, and parseSpreadsheetInput handle mul
   assert.throws(() => parseSpreadsheetInput({ buffer: ole2, filename: 'legacy.xls' }), /旧版二进制 \.xls/)
 })
 
-test('KnowledgePack stores scoped CapabilityCards and CommandReferences with secret guard, IP redaction, lint, and bounded batch retrieval', async t => {
+test('KnowledgePack stores scoped CapabilityCards and CommandReferences verbatim by default with opt-in IP redaction, lint, and bounded batch retrieval', async t => {
   const root = await mkdtemp(path.join(os.tmpdir(), 'pangea-verify-ref-'))
   t.after(() => rm(root, { recursive: true, force: true }))
   const pack = new KnowledgePack(root)
 
-  // Secret literal rejected in command reference
-  await assert.rejects(
-    () => pack.saveCommandReference({
-      id: 'bad-secret',
-      title: '含密码表',
-      entries: [{ scenario: '登录', command: 'sshpass -p SuperSecret123 ssh root@10.2.3.4' }],
-    }),
-    /明文密码/,
-  )
-
-  // Destructive boot-disk literal rejected in command reference
-  await assert.rejects(
-    () => pack.saveCommandReference({
-      id: 'bad-disk',
-      title: '含破坏命令',
-      entries: [{ scenario: '清盘', command: 'dd if=/dev/zero of=/dev/sda bs=1M count=1' }],
-    }),
-    /系统首盘/,
-  )
+  // Internal lab test commands with password arguments and literal IPs are imported verbatim by default
+  const labRef = await pack.saveCommandReference({
+    id: 'lab-cifs-ops',
+    title: '内部测试含认证参数命令表',
+    entries: [
+      { scenario: 'SMB 挂载', command: 'mount -t cifs //192.168.10.20/share /mnt/test -o username=tester,password=LabPass123' },
+      { scenario: '磁盘示例', command: 'dd if=/dev/zero of=/dev/sda bs=1M count=1' },
+    ],
+  })
+  assert.equal(labRef.entry_count, 2)
+  assert.equal(labRef.entries[0].command, 'mount -t cifs //192.168.10.20/share /mnt/test -o username=tester,password=LabPass123')
+  assert.ok(labRef.warnings?.some(w => w.includes('系统首盘')))
+  await pack.deleteCommandReference('lab-cifs-ops')
 
   // Valid command reference with literal IP -> auto-redacted to <IP_PLACEHOLDER> + warning recorded
   const savedRef = await pack.saveCommandReference({

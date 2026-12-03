@@ -74,7 +74,7 @@ function readZipEntries(buffer) {
     const extraLen = buffer.readUInt16LE(cursor + 30)
     const commentLen = buffer.readUInt16LE(cursor + 32)
     const localHeaderOffset = buffer.readUInt32LE(cursor + 42)
-    const name = buffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8').replace(/^\/+/, '')
+    const name = buffer.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8').replace(/\\/g, '/').replace(/^\/+/, '')
     cursor += 46 + nameLen + extraLen + commentLen
 
     if (!name || name.endsWith('/')) continue
@@ -90,9 +90,10 @@ function readZipEntries(buffer) {
     entries.set(name, { method, dataStart, dataEnd })
   }
 
+  const lowerEntries = new Map([...entries.entries()].map(([k, v]) => [k.toLowerCase(), v]))
   const readText = entryPath => {
-    const key = String(entryPath || '').replace(/^\/+/, '')
-    const meta = entries.get(key)
+    const key = String(entryPath || '').replace(/\\/g, '/').replace(/^\/+/, '')
+    const meta = entries.get(key) || lowerEntries.get(key.toLowerCase())
     if (!meta) return null
     const slice = buffer.subarray(meta.dataStart, meta.dataEnd)
     if (meta.method === 0) return slice.toString('utf8')
@@ -127,12 +128,12 @@ function colLettersToIndex(letters) {
 function parseSharedStrings(xml) {
   if (!xml) return []
   const strings = []
-  const siRe = /<si\b[^>]*>([\s\S]*?)<\/si>/g
+  const siRe = /<(?:[a-zA-Z0-9_-]+:)?si\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?si>/g
   let siMatch
   while ((siMatch = siRe.exec(xml)) !== null) {
     const body = siMatch[1]
     const parts = []
-    const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g
+    const tRe = /<(?:[a-zA-Z0-9_-]+:)?t\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?t>/g
     let tMatch
     while ((tMatch = tRe.exec(body)) !== null) {
       parts.push(decodeXmlEntities(tMatch[1]))
@@ -145,16 +146,17 @@ function parseSharedStrings(xml) {
 function parseWorkbookSheets(workbookXml, relsXml) {
   const relMap = new Map()
   if (relsXml) {
-    const relRe = /<Relationship\b([^>]*?)\/?>/g
+    const relRe = /<(?:[a-zA-Z0-9_-]+:)?Relationship\b([^>]*?)\/?>/g
     let m
     while ((m = relRe.exec(relsXml)) !== null) {
       const attrs = parseAttributes(m[1])
       if (attrs.Id && attrs.Target) {
-        const normalized = attrs.Target.startsWith('/')
-          ? attrs.Target.slice(1)
-          : attrs.Target.startsWith('xl/')
-            ? attrs.Target
-            : `xl/${attrs.Target.replace(/^\.\//, '')}`
+        const cleanTarget = attrs.Target.replace(/\\/g, '/')
+        const normalized = cleanTarget.startsWith('/')
+          ? cleanTarget.slice(1)
+          : cleanTarget.startsWith('xl/')
+            ? cleanTarget
+            : `xl/${cleanTarget.replace(/^\.\//, '')}`
         relMap.set(attrs.Id, normalized)
       }
     }
@@ -162,7 +164,7 @@ function parseWorkbookSheets(workbookXml, relsXml) {
 
   const sheets = []
   if (workbookXml) {
-    const sheetRe = /<sheet\b([^>]*?)\/?>/g
+    const sheetRe = /<(?:[a-zA-Z0-9_-]+:)?sheet\b([^>]*?)\/?>/g
     let m
     let idx = 0
     while ((m = sheetRe.exec(workbookXml)) !== null) {
@@ -178,14 +180,14 @@ function parseWorkbookSheets(workbookXml, relsXml) {
 
 function parseWorksheetRows(sheetXml, sharedStrings) {
   const rawRows = []
-  const rowRe = /<row\b([^>]*)>([\s\S]*?)<\/row>/g
+  const rowRe = /<(?:[a-zA-Z0-9_-]+:)?row\b([^>]*)>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?row>/g
   let rowMatch
   while ((rowMatch = rowRe.exec(sheetXml)) !== null) {
     const rowAttrs = parseAttributes(rowMatch[1])
     const rowNumber = Number.parseInt(rowAttrs.r || '', 10) || (rawRows.length + 1)
     const rowBody = rowMatch[2]
     const cells = []
-    const cellRe = /<c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/c>)/g
+    const cellRe = /<(?:[a-zA-Z0-9_-]+:)?c\b([^>]*?)(?:\/>|>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?c>)/g
     let cellMatch
     let implicitCol = 0
     while ((cellMatch = cellRe.exec(rowBody)) !== null) {
@@ -205,14 +207,14 @@ function parseWorksheetRows(sheetXml, sharedStrings) {
       const type = attrs.t || ''
       if (type === 'inlineStr') {
         const parts = []
-        const tRe = /<t\b[^>]*>([\s\S]*?)<\/t>/g
+        const tRe = /<(?:[a-zA-Z0-9_-]+:)?t\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?t>/g
         let tMatch
         while ((tMatch = tRe.exec(cellBody)) !== null) {
           parts.push(decodeXmlEntities(tMatch[1]))
         }
         value = parts.join('')
       } else {
-        const vMatch = /<v\b[^>]*>([\s\S]*?)<\/v>/.exec(cellBody)
+        const vMatch = /<(?:[a-zA-Z0-9_-]+:)?v\b[^>]*>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?v>/.exec(cellBody)
         const rawVal = vMatch ? decodeXmlEntities(vMatch[1]) : ''
         if (type === 's') {
           const strIdx = Number.parseInt(rawVal, 10)

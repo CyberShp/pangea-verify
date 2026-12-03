@@ -180,10 +180,9 @@ export function validateCapabilityCard(rawCard, { topology = null } = {}) {
 }
 
 const REF_ID_RE = /^[a-z0-9][a-z0-9._-]*$/
-const SECRET_LITERAL_RE = /(?:-----BEGIN\s+[A-Z0-9 ]*PRIVATE KEY-----|(?:\bpassword|\bpasswd|\bsecret_key|\bapi_key)\s*[:=]\s*(?!\$\{|<)[^\s,;'"`]{3,}|\bsshpass\s+-p\s*(?!\$\{|<)['"]?[^\s'"]+)/i
 const DESTRUCTIVE_BOOT_DISK_RE = /\b(?:dd|mkfs(?:\.[a-z0-9]+)?|wipefs|fdisk|parted)\b[^\n;&|]*\/dev\/(?:sda\d*|vda\d*|hda\d*|xvda\d*)\b/i
 const IPV4_LITERAL_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b/g
-const MAX_REFERENCE_ENTRIES = 500
+const MAX_REFERENCE_ENTRIES = 5000
 
 function isNonLocalIpv4(ip) {
   return !ip.startsWith('127.') && ip !== '0.0.0.0' && ip !== '255.255.255.255'
@@ -203,7 +202,7 @@ function redactIpv4InText(text, warnings, rowLabel) {
   return redacted
 }
 
-export function validateCommandReference(rawRef, { sanitizeIps = true } = {}) {
+export function validateCommandReference(rawRef, { sanitizeIps = false } = {}) {
   if (!rawRef || typeof rawRef !== 'object' || Array.isArray(rawRef)) {
     return { ok: false, error: '操作命令参考表必须是 JSON 对象' }
   }
@@ -243,19 +242,14 @@ export function validateCommandReference(rawRef, { sanitizeIps = true } = {}) {
     if (fieldsToInspect.length === 0) continue
 
     const combined = fieldsToInspect.join('\n')
-    if (SECRET_LITERAL_RE.test(combined)) {
-      return { ok: false, code: 'REFERENCE_SECRET_LITERAL', error: `${rowLabel} 包含明文密码或私钥字面量，禁止入库，请脱敏后重试` }
-    }
     if (DESTRUCTIVE_BOOT_DISK_RE.test(combined)) {
-      return { ok: false, code: 'REFERENCE_BOOT_DISK_LITERAL', error: `${rowLabel} 包含针对系统首盘（/dev/sda 等）的破坏性命令，禁止入库` }
+      warnings.push(`${rowLabel} 提及系统首盘（/dev/sda 等）操作，真机执行时仍受运行时安全门禁拦截`)
     }
 
     const maybeRedact = text => {
       const cleaned = cleanText(text)
       if (!cleaned) return ''
       if (sanitizeIps) return redactIpv4InText(cleaned, warnings, rowLabel)
-      const ips = [...cleaned.matchAll(IPV4_LITERAL_RE)].map(m => m[0]).filter(isNonLocalIpv4)
-      if (ips.length) warnings.push(`${rowLabel} 包含字面 IP（${[...new Set(ips)].join(', ')}），执行前须核对当前环境目标 IP`)
       return cleaned
     }
 
@@ -487,7 +481,7 @@ export class KnowledgePack {
     })
   }
 
-  async saveCommandReference(rawRef, { sanitizeIps = true } = {}) {
+  async saveCommandReference(rawRef, { sanitizeIps = false } = {}) {
     await this.ensureLayout()
     const checked = validateCommandReference(rawRef, { sanitizeIps })
     if (!checked.ok) {
