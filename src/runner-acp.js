@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { KnowledgePack, extractReferenceSearchTerms, validateDomainManual, validateFormalCardStamp } from './knowledge.js'
+import { KnowledgePack, extractReferenceSearchTerms, mergeKnowledgeLayers, validateDomainManual } from './knowledge.js'
 import { lookupCodeCliHints } from './code-index.js'
 
 const posixPath = value => String(value ?? '').replaceAll('\\', '/')
@@ -20,8 +20,11 @@ function collectSourcePathsFromTargets(targets = []) {
   return [...new Set(paths)]
 }
 
-function collectKeywordsFromContext(targets = [], environmentHints = null) {
+function collectKeywordsFromContext(targets = [], environmentHints = null, instructions = '') {
   const parts = []
+  if (typeof instructions === 'string' && instructions.trim()) {
+    parts.push(instructions.trim())
+  }
   for (const target of targets || []) {
     if (!target || typeof target !== 'object') continue
     for (const field of ['target_key', 'title', 'trigger', 'external_observation', 'exclusion_condition']) {
@@ -36,6 +39,66 @@ function collectKeywordsFromContext(targets = [], environmentHints = null) {
   return parts
 }
 
+function scoreFormalCard(card, { searchTerms = [], sourcePaths = [], envTags = new Set() } = {}) {
+  const hay = [
+    card.id,
+    card.title,
+    card.domain,
+    card.intent,
+    ...(card.source_modules || []),
+    ...(card.topology_tags || []),
+    card.environment_scope || '',
+    card.notes || '',
+  ].join(' ').toLowerCase()
+
+  let score = 0
+  if (String(card.id || '').startsWith('setup.')) score += 2
+  if (card.status === 'verified') score += 1.5
+  for (const tag of card.topology_tags || []) {
+    if (envTags.has(String(tag || '').toLowerCase())) score += 5
+  }
+  for (const srcPath of sourcePaths) {
+    const lower = srcPath.toLowerCase()
+    if ((card.source_modules || []).some(m => m && lower.includes(m.toLowerCase()))) {
+      score += 6
+    }
+  }
+  for (const { term, weight } of searchTerms) {
+    if (hay.includes(term)) score += weight
+  }
+  return score
+}
+
+function summarizeCardForContext(card, { includeBody = false } = {}) {
+  const base = {
+    id: card.id,
+    title: card.title,
+    domain: card.domain,
+    intent: card.intent,
+    source_modules: card.source_modules || [],
+    required_roles: card.required_roles || [],
+    side_effect: card.side_effect,
+    status: card.status,
+    ...(card.layer ? { layer: card.layer } : {}),
+    ...(card.conflict ? { conflict: true } : {}),
+    ...(card.version_match ? { version_match: card.version_match } : {}),
+    ...(Array.isArray(card.topology_tags) && card.topology_tags.length ? { topology_tags: card.topology_tags } : {}),
+    ...(card.environment_scope ? { environment_scope: card.environment_scope } : {}),
+    ...(card.card_path ? { path: posixPath(card.card_path) } : {}),
+    mismatch_count: Number(card.mismatch_count) || 0,
+  }
+  if (!includeBody) return base
+  return {
+    ...base,
+    parameters: card.parameters || [],
+    precheck: card.precheck || [],
+    execute: card.execute || [],
+    verify_effect: card.verify_effect || [],
+    cleanup: card.cleanup || [],
+    ...(card.notes ? { notes: card.notes } : {}),
+  }
+}
+
 function selectDomainPresets({ presetProfiles = [], localManuals = [], detectedTools = [], keywords = [] } = {}) {
   const merged = new Map()
   for (const raw of Array.isArray(presetProfiles) ? presetProfiles : []) {
@@ -44,7 +107,13 @@ function selectDomainPresets({ presetProfiles = [], localManuals = [], detectedT
   }
   for (const raw of Array.isArray(localManuals) ? localManuals : []) {
     const checked = validateDomainManual(raw)
-    if (checked.ok) merged.set(checked.value.id, { ...checked.value, source: 'knowledge_pack' })
+    if (checked.ok) {
+      merged.set(checked.value.id, {
+        ...checked.value,
+        source: raw.layer === 'official' ? 'official_knowledge_pack' : 'knowledge_pack',
+        ...(raw.layer ? { layer: raw.layer } : {}),
+      })
+    }
   }
   if (merged.size === 0) return []
 
@@ -79,74 +148,107 @@ function selectDomainPresets({ presetProfiles = [], localManuals = [], detectedT
 
 export async function buildBatchKnowledgeContext({
   packDir = '',
+  officialPackDir = '',
   targets = [],
   topology = null,
   environmentHints = null,
+  instructions = '',
   presetProfiles = [],
   detectedTools = [],
+  inlineCardLimit = 8,
 } = {}) {
-  const hasPackDir = Boolean(String(packDir || '').trim())
+  const hasLocalDir = Boolean(String(packDir || '').trim())
+  const hasOfficialDir = Boolean(String(officialPackDir || '').trim())
   const hasPresets = Array.isArray(presetProfiles) && presetProfiles.length > 0
-  if (!hasPackDir && !hasPresets) return null
+  if (!hasLocalDir && !hasOfficialDir && !hasPresets) return null
 
-  const keywords = collectKeywordsFromContext(targets, environmentHints)
-  const cards = []
+  const keywords = collectKeywordsFromContext(targets, environmentHints, instructions)
+  const searchTerms = extractReferenceSearchTerms(keywords)
+  const sourcePaths = collectSourcePathsFromTargets(targets)
+  const envTags = [
+    ...(Array.isArray(topology?.vars?.topology_tags) ? topology.vars.topology_tags : []),
+    ...(typeof topology?.vars?.topology_tags === 'string' ? topology.vars.topology_tags.split(/[,，、;\s]+/) : []),
+    ...(Array.isArray(environmentHints?.topology_tags) ? environmentHints.topology_tags : []),
+  ].map(v => String(v || '').trim()).filter(Boolean)
+  const envTagSet = new Set(envTags.map(t => t.toLowerCase()))
+
+  let cards = []
   const warnings = []
   let refQuery = { sheets: [], matched_entries: [] }
   let codeCliHints = []
-  let localManuals = []
+  let layerManuals = []
+  let layerConflicts = []
   let packRoot = ''
+  let officialRoot = ''
 
-  if (hasPackDir) {
-    const pack = new KnowledgePack(packDir)
-    packRoot = pack.root
-    // Gate 4: Batch execution strictly consumes verified/human_attested cards only (never drafts)
-    const catalog = await pack.readCatalog({ includeDrafts: false })
+  if (hasLocalDir || hasOfficialDir) {
+    const merged = await mergeKnowledgeLayers({
+      officialDir: officialPackDir,
+      localDir: packDir,
+      includeDrafts: false,
+    })
+    packRoot = merged.local_dir || merged.official_dir
+    officialRoot = merged.official_dir
+    layerConflicts = merged.conflicts
+    layerManuals = merged.manuals
+    if (Array.isArray(merged.warnings) && merged.warnings.length) {
+      warnings.push(...merged.warnings)
+    }
+
     const availableRoles = topology?.nodes
       ? new Set(Object.values(topology.nodes).map(n => n.role))
       : null
     const roleMatched = availableRoles
-      ? catalog.cards.filter(c => (c.required_roles || []).every(r => availableRoles.has(r)))
-      : catalog.cards
+      ? merged.cards.filter(c => (c.required_roles || []).every(r => availableRoles.has(r)))
+      : merged.cards
 
-    for (const summary of roleMatched) {
-      const full = await pack.getCard(summary.id, { allowDraft: false })
-      if (!full) continue
-      const stamp = validateFormalCardStamp(full)
-      if (!stamp.ok) {
-        warnings.push(stamp.error)
-        continue
+    const scored = roleMatched
+      .map(card => ({ card, score: scoreFormalCard(card, { searchTerms, sourcePaths, envTags: envTagSet }) }))
+      .sort((a, b) => b.score - a.score || a.card.id.localeCompare(b.card.id))
+
+    const topK = Math.max(1, Math.min(Number(inlineCardLimit) || 8, 20))
+    cards = scored.map(({ card }, idx) => summarizeCardForContext(card, { includeBody: idx < topK }))
+
+    // Query command references across official + local layers without mutating official layer
+    const refDirs = [...new Set([merged.official_dir, merged.local_dir].filter(Boolean))]
+    const allSheets = new Map()
+    const allMatched = []
+    for (const dir of refDirs) {
+      const layer = dir === merged.official_dir && dir !== merged.local_dir ? 'official' : 'local'
+      const pack = new KnowledgePack(dir)
+      const q = await pack.queryCommandReferences({ keywords, topologyTags: envTags, limit: 25 }).catch(() => ({ sheets: [], matched_entries: [] }))
+      for (const s of q.sheets || []) {
+        allSheets.set(s.id, { ...s, layer })
       }
-      cards.push(summary)
+      for (const entry of q.matched_entries || []) {
+        allMatched.push({ ...entry, layer })
+      }
+      const hints = await lookupCodeCliHints(dir, sourcePaths).catch(() => [])
+      for (const h of hints) codeCliHints.push(h)
     }
-
-    const envTags = [
-      ...(Array.isArray(topology?.vars?.topology_tags) ? topology.vars.topology_tags : []),
-      ...(typeof topology?.vars?.topology_tags === 'string' ? topology.vars.topology_tags.split(/[,，、;\s]+/) : []),
-      ...(Array.isArray(environmentHints?.topology_tags) ? environmentHints.topology_tags : []),
-    ].map(v => String(v || '').trim()).filter(Boolean)
-    refQuery = await pack.queryCommandReferences({ keywords, topologyTags: envTags, limit: 25 })
-    localManuals = await pack.readManuals()
-
-    const sourcePaths = collectSourcePathsFromTargets(targets)
-    codeCliHints = await lookupCodeCliHints(packDir, sourcePaths)
+    refQuery = {
+      sheets: [...allSheets.values()],
+      matched_entries: allMatched.slice(0, 30),
+    }
   }
 
   const domainPresets = selectDomainPresets({
     presetProfiles,
-    localManuals,
+    localManuals: layerManuals,
     detectedTools,
     keywords,
   })
 
   return {
     ...(packRoot ? { pack_root: packRoot } : {}),
-    read_only_batch_policy: '只允许只读消费 verified/human_attested 正式能力卡、domain_presets 先验交互规范与 reference 操作命令参考表；严禁跑批中途改写知识包文件。',
-    applicability_policy: '每张能力卡和参考表均可能仅适用于特定组网/前提（见 topology_tags 与 environment_scope）。若 precheck 或环境探活表明当前组网不适用，请直接跳过（not_applicable），不要强行执行、也不要误记为 card_feedback 失配；仅在适用前提满足但命令/参数在当前固件失效时才记入 card_feedback。reference 级参考表未经当前环境实证，执行前须先以只读命令核对路径与参数。',
+    ...(officialRoot && officialRoot !== packRoot ? { official_pack_root: officialRoot } : {}),
+    read_only_batch_policy: '只允许只读消费 verified/human_attested 正式能力卡、domain_presets 先验交互规范与 reference 操作命令参考表；严禁跑批中途改写官方或本地知识包文件。',
+    applicability_policy: '每张能力卡和参考表均可能仅适用于特定组网/前提（见 topology_tags 与 environment_scope）。Top 命中卡片已直接内联完整 precheck/execute/verify_effect/cleanup 步骤模板，优先按模板参数化复用；若 precheck 或环境探活表明当前组网不适用，请直接跳过（not_applicable），不要误记为 card_feedback 失配；仅在适用前提满足但命令/参数在当前固件失效时才记入 card_feedback。reference 级参考表未经当前环境实证，执行前须先以只读命令核对路径与参数。',
     cards,
     ...(domainPresets.length ? { domain_presets: domainPresets } : {}),
     ...(refQuery.sheets.length ? { command_references: refQuery } : {}),
     code_cli_hints: codeCliHints,
+    ...(layerConflicts.length ? { layer_conflicts: layerConflicts.map(c => ({ card_id: c.card_id, title: c.title })) } : {}),
     ...(warnings.length ? { warnings } : {}),
   }
 }

@@ -1043,12 +1043,14 @@ export class KnowledgePack {
     return attestedCard
   }
 
-  async recordFeedback({ cardId, sessionId = '', commandId = '', errorSummary, firmwareHint = '' } = {}) {
+  async recordFeedback({ cardId, sessionId = '', commandId = '', errorSummary, firmwareHint = '', allowExternalCard = false } = {}) {
     await this.ensureLayout()
     const summary = cleanText(errorSummary)
     if (!summary) throw new Error('errorSummary 不能为空')
-    const existing = await this.getCard(cardId, { allowDraft: false })
-    if (!existing) throw new Error(`未找到正式能力卡「${cardId}」，无法记录跑批失配反馈`)
+    if (!allowExternalCard) {
+      const existing = await this.getCard(cardId, { allowDraft: false })
+      if (!existing) throw new Error(`未找到正式能力卡「${cardId}」，无法记录跑批失配反馈`)
+    }
 
     const entry = {
       at: new Date().toISOString(),
@@ -1189,5 +1191,443 @@ export class KnowledgePack {
     }
 
     return { ok: errors.length === 0, errors }
+  }
+}
+
+export function computeCardFingerprint(card) {
+  const checked = validateCapabilityCard(card)
+  const payload = checked.ok ? checked.value : {
+    id: cleanText(card?.id),
+    title: cleanText(card?.title),
+    domain: cleanText(card?.domain),
+    intent: cleanText(card?.intent),
+    side_effect: cleanText(card?.side_effect),
+    precheck: normalizeStepSlot(card?.precheck),
+    execute: normalizeStepSlot(card?.execute),
+    verify_effect: normalizeStepSlot(card?.verify_effect),
+    cleanup: normalizeStepSlot(card?.cleanup),
+  }
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex')
+}
+
+async function readPackCardsReadOnly(packDir, { includeDrafts = false, warnings = null } = {}) {
+  const dir = cleanText(packDir)
+  if (!dir) return new Map()
+  const pack = new KnowledgePack(dir)
+  const tiers = includeDrafts ? ['drafts', 'attested', 'verified'] : ['attested', 'verified']
+  const byId = new Map()
+  for (const tier of tiers) {
+    const list = await pack.readTierCards(tier)
+    for (const card of list) {
+      if (!card?.id) continue
+      if (tier !== 'drafts') {
+        const stamp = validateFormalCardStamp(card)
+        if (!stamp.ok) {
+          if (Array.isArray(warnings)) warnings.push(stamp.error)
+          continue
+        }
+      }
+      byId.set(card.id, { card, tier, path: pack.cardPath(tier, card.id) })
+    }
+  }
+  return byId
+}
+
+export async function mergeKnowledgeLayers({
+  officialDir = '',
+  localDir = '',
+  includeDrafts = false,
+} = {}) {
+  const normOfficial = cleanText(officialDir) ? path.resolve(officialDir) : ''
+  const normLocal = cleanText(localDir) ? path.resolve(localDir) : ''
+  const sameDir = Boolean(normOfficial && normLocal && normOfficial === normLocal)
+  const warnings = []
+
+  const officialCards = normOfficial ? await readPackCardsReadOnly(normOfficial, { includeDrafts: false, warnings }) : new Map()
+  const localCards = (normLocal && !sameDir)
+    ? await readPackCardsReadOnly(normLocal, { includeDrafts, warnings })
+    : (sameDir ? await readPackCardsReadOnly(normLocal, { includeDrafts, warnings }) : new Map())
+
+  const localPack = normLocal ? new KnowledgePack(normLocal) : null
+  const officialPack = normOfficial ? new KnowledgePack(normOfficial) : null
+
+  const mergedCards = []
+  const conflicts = []
+  const allIds = new Set([...officialCards.keys(), ...localCards.keys()])
+
+  for (const id of [...allIds].sort((a, b) => a.localeCompare(b))) {
+    const off = officialCards.get(id)
+    const loc = sameDir ? null : localCards.get(id)
+    const mismatchCount = localPack ? await localPack.countFeedback(id).catch(() => 0) : 0
+
+    if (off && !loc) {
+      mergedCards.push({
+        ...off.card,
+        layer: 'official',
+        card_path: off.path,
+        mismatch_count: mismatchCount,
+      })
+      continue
+    }
+    if (!off && loc) {
+      mergedCards.push({
+        ...loc.card,
+        layer: 'local',
+        card_path: loc.path,
+        mismatch_count: mismatchCount,
+      })
+      continue
+    }
+
+    // Both official and local exist for the same card ID
+    const offFp = computeCardFingerprint(off.card)
+    const locFp = computeCardFingerprint(loc.card)
+    if (offFp === locFp) {
+      mergedCards.push({
+        ...off.card,
+        layer: 'official',
+        synced_with_official: true,
+        card_path: off.path,
+        mismatch_count: mismatchCount,
+      })
+      continue
+    }
+
+    const baseSha = cleanText(loc.card.base_official_sha256)
+    const ackSha = cleanText(loc.card.acknowledged_official_sha256)
+    const localWinsCleanly = baseSha === offFp || (loc.card.prefer_local === true && ackSha === offFp)
+
+    if (localWinsCleanly) {
+      mergedCards.push({
+        ...loc.card,
+        layer: 'local_override',
+        card_path: loc.path,
+        mismatch_count: mismatchCount,
+      })
+    } else {
+      // Official updated or unacknowledged divergence: prefer official by default, preserve local for user resolution
+      const conflictInfo = {
+        card_id: id,
+        title: off.card.title || loc.card.title || id,
+        official_sha256: offFp,
+        local_sha256: locFp,
+        official_status: off.card.status,
+        local_status: loc.card.status,
+        official_updated_at: off.card.updated_at || null,
+        local_updated_at: loc.card.updated_at || null,
+        official_path: off.path,
+        local_path: loc.path,
+      }
+      conflicts.push(conflictInfo)
+      mergedCards.push({
+        ...off.card,
+        layer: 'official',
+        conflict: true,
+        conflict_info: conflictInfo,
+        card_path: off.path,
+        mismatch_count: mismatchCount,
+      })
+    }
+  }
+
+  // Merge manuals (official base + local overlay)
+  const manualMap = new Map()
+  if (officialPack) {
+    for (const m of await officialPack.readManuals().catch(() => [])) {
+      manualMap.set(m.id, { ...m, layer: 'official' })
+    }
+  }
+  if (localPack && !sameDir) {
+    for (const m of await localPack.readManuals().catch(() => [])) {
+      const existed = manualMap.has(m.id)
+      manualMap.set(m.id, { ...m, layer: existed ? 'local_override' : 'local' })
+    }
+  }
+
+  // Merge command references (official base + local overlay)
+  const refMap = new Map()
+  if (officialPack) {
+    for (const r of await officialPack.readCommandReferences().catch(() => [])) {
+      refMap.set(r.id, { ...r, layer: 'official', ref_path: officialPack.referencePath(r.id) })
+    }
+  }
+  if (localPack && !sameDir) {
+    for (const r of await localPack.readCommandReferences().catch(() => [])) {
+      const existed = refMap.has(r.id)
+      refMap.set(r.id, { ...r, layer: existed ? 'local_override' : 'local', ref_path: localPack.referencePath(r.id) })
+    }
+  }
+
+  return {
+    official_dir: normOfficial,
+    local_dir: normLocal,
+    cards: mergedCards,
+    conflicts,
+    manuals: [...manualMap.values()].sort((a, b) => a.id.localeCompare(b.id)),
+    references: [...refMap.values()].sort((a, b) => a.id.localeCompare(b.id)),
+    warnings,
+  }
+}
+
+export async function resolveLayerConflict({ officialDir, localDir, cardId, choice } = {}) {
+  const id = cleanText(cardId)
+  if (!CARD_ID_RE.test(id)) throw new Error(`无效的 cardId：${cardId}`)
+  if (choice !== 'official' && choice !== 'local') {
+    throw new Error('choice 必须为 "official" 或 "local"')
+  }
+  const normOfficial = cleanText(officialDir) ? path.resolve(officialDir) : ''
+  const normLocal = cleanText(localDir) ? path.resolve(localDir) : ''
+  if (!normOfficial || !normLocal || normOfficial === normLocal) {
+    throw new Error('需要同时配置独立的官方只读层与本地个人层目录')
+  }
+
+  const localPack = new KnowledgePack(normLocal)
+  if (choice === 'official') {
+    let removed = false
+    for (const tier of ALLOWED_CARD_TIERS) {
+      try {
+        await unlink(localPack.cardPath(tier, id))
+        removed = true
+      } catch (err) {
+        if (err?.code !== 'ENOENT') throw err
+      }
+    }
+    await localPack.rebuildCatalog()
+    return { ok: true, card_id: id, resolution: 'official', removed_local: removed }
+  }
+
+  // choice === 'local': stamp acknowledged official fingerprint on the local card
+  const officialCards = await readPackCardsReadOnly(normOfficial, { includeDrafts: false })
+  const off = officialCards.get(id)
+  if (!off) throw new Error(`官方层未找到能力卡「${id}」`)
+  const offFp = computeCardFingerprint(off.card)
+
+  const localCards = await readPackCardsReadOnly(normLocal, { includeDrafts: true })
+  const loc = localCards.get(id)
+  if (!loc) throw new Error(`本地层未找到能力卡「${id}」`)
+
+  const updated = {
+    ...loc.card,
+    base_official_sha256: offFp,
+    acknowledged_official_sha256: offFp,
+    prefer_local: true,
+    updated_at: new Date().toISOString(),
+  }
+  await writeAtomicJson(loc.path, updated)
+  await localPack.rebuildCatalog()
+  return { ok: true, card_id: id, resolution: 'local', acknowledged_official_sha256: offFp }
+}
+
+export async function exportLocalContributionBundle({ localDir, officialDir = '' } = {}) {
+  const normLocal = cleanText(localDir) ? path.resolve(localDir) : ''
+  if (!normLocal) throw new Error('localDir 不能为空')
+  const normOfficial = cleanText(officialDir) ? path.resolve(officialDir) : ''
+  const sameDir = Boolean(normOfficial && normOfficial === normLocal)
+
+  const localPack = new KnowledgePack(normLocal)
+  const lint = await localPack.lint()
+  const officialCards = (normOfficial && !sameDir)
+    ? await readPackCardsReadOnly(normOfficial, { includeDrafts: false })
+    : new Map()
+  const localFormal = await readPackCardsReadOnly(normLocal, { includeDrafts: false })
+
+  const cards = []
+  for (const [id, loc] of localFormal.entries()) {
+    const off = officialCards.get(id)
+    if (off && computeCardFingerprint(off.card) === computeCardFingerprint(loc.card)) continue
+    cards.push({
+      change_kind: off ? 'update' : 'new',
+      card: loc.card,
+    })
+  }
+
+  const officialManualIds = new Set()
+  const officialManualById = new Map()
+  if (normOfficial && !sameDir) {
+    const offPack = new KnowledgePack(normOfficial)
+    for (const m of await offPack.readManuals().catch(() => [])) {
+      officialManualIds.add(m.id)
+      officialManualById.set(m.id, JSON.stringify({ ...m, updated_at: undefined }))
+    }
+  }
+  const manuals = []
+  for (const m of await localPack.readManuals().catch(() => [])) {
+    const serialized = JSON.stringify({ ...m, updated_at: undefined })
+    if (officialManualIds.has(m.id) && officialManualById.get(m.id) === serialized) continue
+    manuals.push({
+      change_kind: officialManualIds.has(m.id) ? 'update' : 'new',
+      manual: m,
+    })
+  }
+
+  const feedback = []
+  const fbDir = path.join(normLocal, 'feedback')
+  try {
+    const entries = await readdir(fbDir, { withFileTypes: true })
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue
+      const raw = await readFile(path.join(fbDir, entry.name), 'utf8')
+      for (const line of raw.split(/\r?\n/).filter(Boolean)) {
+        try { feedback.push(JSON.parse(line)) } catch {}
+      }
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') throw err
+  }
+
+  return {
+    schema_version: 1,
+    exported_at: new Date().toISOString(),
+    lint_ok: lint.ok,
+    lint_errors: lint.errors,
+    counts: {
+      cards: cards.length,
+      manuals: manuals.length,
+      feedback: feedback.length,
+    },
+    cards,
+    manuals,
+    feedback,
+  }
+}
+
+function parameterizeCommandText(rawCmd, envLiterals, extraReplacements = []) {
+  let out = String(rawCmd ?? '').trim()
+  if (!out) return ''
+
+  // Sort longer literals first to avoid partial substring replacement
+  const pairs = []
+  if (envLiterals instanceof Map) {
+    for (const [literal, source] of envLiterals.entries()) {
+      if (!literal || literal.length < 3) continue
+      let placeholder = '${resource.value}'
+      if (/ssh\.ip|mgmt_ip/i.test(source)) placeholder = '${node.array.ip}'
+      else if (/host.*ip/i.test(source)) placeholder = '${node.host.ip}'
+      else if (/data_ip/i.test(source)) placeholder = '${resource.data_ip}'
+      else if (/nic/i.test(source)) placeholder = '${resource.data_nic}'
+      else if (/block_device/i.test(source)) placeholder = '${resource.block_device}'
+      pairs.push([literal, placeholder])
+    }
+  }
+  for (const [literal, placeholder] of extraReplacements) {
+    if (literal) pairs.push([literal, placeholder])
+  }
+  pairs.sort((a, b) => b[0].length - a[0].length)
+  for (const [literal, placeholder] of pairs) {
+    out = out.split(literal).join(placeholder)
+  }
+
+  // Replace any remaining non-local IPv4 literals
+  out = out.replace(IPV4_LITERAL_RE, ip => (isNonLocalIpv4(ip) ? '${resource.data_ip}' : ip))
+  // Replace boot disk literals if any
+  out = out.replace(BOOT_DISK_RE, '${resource.block_device}')
+  return out
+}
+
+export function extractCardDraftFromTranscript({
+  transcriptEntries = [],
+  evidenceCommandIds = [],
+  registeredCleanups = [],
+  topology = null,
+  cardMeta = {},
+} = {}) {
+  const envLiterals = extractEnvironmentLiterals(topology)
+  const evidenceSet = new Set((Array.isArray(evidenceCommandIds) ? evidenceCommandIds : []).map(String))
+  const entries = (Array.isArray(transcriptEntries) ? transcriptEntries : []).filter(e => e && !e.blocked)
+
+  const selected = evidenceSet.size > 0
+    ? entries.filter(e => evidenceSet.has(String(e.command_id || '')) || e.phase === 'cleanup')
+    : entries.filter(e => e.phase === 'worker' || e.phase === 'cleanup')
+
+  const roles = new Set()
+  const precheck = []
+  const execute = []
+  const verifyEffect = []
+  const cleanup = []
+  const usedCommandIds = []
+
+  const roleForTarget = target => (target === 'array' ? 'controller' : (NODE_ROLES.includes(target) ? target : 'host'))
+
+  for (const entry of selected) {
+    const cmdText = cleanText(entry.command)
+    if (!cmdText) continue
+    const role = roleForTarget(entry.target)
+    roles.add(role)
+    const paramCmd = parameterizeCommandText(cmdText, envLiterals)
+    const step = { target: role, kind: 'ssh', command: paramCmd }
+    if (entry.command_id) usedCommandIds.push(String(entry.command_id))
+
+    if (entry.phase === 'cleanup') {
+      cleanup.push(step)
+    } else if (entry.phase === 'preflight' || entry.phase === 'probe_readonly') {
+      precheck.push(step)
+    } else {
+      execute.push(step)
+    }
+  }
+
+  // Also include registeredCleanups if transcript cleanup steps were empty
+  if (cleanup.length === 0 && Array.isArray(registeredCleanups)) {
+    for (const item of registeredCleanups) {
+      if (!item || item.kind === 'noop' || !cleanText(item.command)) continue
+      const role = roleForTarget(item.target)
+      roles.add(role)
+      cleanup.push({
+        target: role,
+        kind: 'ssh',
+        command: parameterizeCommandText(item.command, envLiterals),
+      })
+    }
+  }
+
+  // Move last read/check command into verify_effect if execute has > 1 step, otherwise mirror observation
+  if (execute.length > 1) {
+    verifyEffect.push(execute[execute.length - 1])
+  } else if (execute.length === 1) {
+    verifyEffect.push({
+      target: execute[0].target,
+      kind: 'ssh',
+      command: execute[0].command,
+      expect: cleanText(cardMeta.expected_observation) || '命令返回成功并观测到预期状态变化',
+    })
+  }
+
+  const sideEffect = cardMeta.side_effect === 'readonly'
+    ? 'readonly'
+    : (cleanup.length > 0 || cardMeta.side_effect === 'mutating' ? 'mutating' : 'readonly')
+
+  if (sideEffect === 'mutating' && precheck.length === 0) {
+    const primaryRole = [...roles][0] || 'controller'
+    precheck.push({ target: primaryRole, kind: 'ssh', command: 'echo precheck_ok' })
+  }
+
+  const parameters = []
+  const allStepText = [...precheck, ...execute, ...verifyEffect, ...cleanup].map(s => s.command || '').join('\n')
+  for (const m of allStepText.matchAll(/\$\{([a-z0-9._-]+)\}/gi)) {
+    if (!parameters.includes(m[1])) parameters.push(m[1])
+  }
+
+  const draft = {
+    id: cleanText(cardMeta.id) || `stimulus.auto.${Date.now().toString(36)}`,
+    title: cleanText(cardMeta.title) || '从真机核验提炼的能力卡',
+    domain: cleanText(cardMeta.domain) || 'general',
+    intent: cleanText(cardMeta.intent) || '由真实真机核验成功记录自动参数化提炼的测试激励与清理套路',
+    source_modules: cleanStringList(cardMeta.source_modules),
+    required_roles: roles.size > 0 ? [...roles] : ['controller'],
+    side_effect: sideEffect,
+    ...(cleanText(cardMeta.version_match) ? { version_match: cleanText(cardMeta.version_match) } : {}),
+    ...(cleanStringList(cardMeta.topology_tags).length ? { topology_tags: cleanStringList(cardMeta.topology_tags) } : {}),
+    ...(cleanText(cardMeta.environment_scope) ? { environment_scope: cleanText(cardMeta.environment_scope) } : {}),
+    parameters,
+    precheck,
+    execute,
+    verify_effect: verifyEffect,
+    cleanup,
+    ...(cleanText(cardMeta.notes) ? { notes: cleanText(cardMeta.notes) } : {}),
+  }
+
+  return {
+    card: draft,
+    command_ids: [...new Set(usedCommandIds)],
   }
 }

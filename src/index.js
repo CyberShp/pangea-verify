@@ -40,7 +40,12 @@ export {
 export {
   KnowledgePack,
   checkCardDeBinding,
+  computeCardFingerprint,
+  exportLocalContributionBundle,
+  extractCardDraftFromTranscript,
   extractReferenceSearchTerms,
+  mergeKnowledgeLayers,
+  resolveLayerConflict,
   validateCapabilityCard,
   validateCommandReference,
   validateDomainManual,
