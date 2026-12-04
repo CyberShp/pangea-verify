@@ -412,10 +412,35 @@ test('VerificationHarness runs parallel Stage-0 snapshot preflight, single-exec 
       outputPath: '/tmp/out.json',
       configPath: '/tmp/gw.json',
       maxGatewayCalls: 40,
+      preflight: {
+        baseline: { target_node: 'ctrl_a', process: 'san_tgt', pid: '7777', binary_path: '/opt/san/bin/san_tgt' },
+        snapshots: {
+          host_0: {
+            available_data_nics: ['ens2f0'],
+            available_data_ips: ['192.168.100.11'],
+            tool_paths: { nvme: '/usr/sbin/nvme' },
+          },
+          ctrl_a: {
+            available_data_nics: ['port_p0'],
+            available_data_ips: ['192.168.100.101'],
+            resolved_ports: [{ id: 'CTE0.IOM1.P0', nic: 'port_p0', ips: ['192.168.100.101'] }],
+            tool_paths: { pgd: '/OSM/bin/pgd' },
+          },
+        },
+      },
+      knowledgeCatalog: {
+        cards: [{ id: 'setup.nas.share' }],
+        command_references: { matched_entries: [{ command: 'pgd show' }] },
+      },
     })
     assert.match(promptSample, /--items-file/)
     assert.match(promptSample, /preflight\.snapshots/)
     assert.match(promptSample, /--cmd-file/)
+    assert.match(promptSample, /192\.168\.100\.11/)
+    assert.match(promptSample, /ens2f0/)
+    assert.match(promptSample, /pgd=\/OSM\/bin\/pgd/)
+    assert.match(promptSample, /setup\.nas\.share/)
+    assert.match(promptSample, /乐观直达执行纪律/)
 
     const store = new TopologyStore(path.join(tempDir, 'topos.json'), { platform: 'linux' })
     await store.save({

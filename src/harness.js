@@ -1383,24 +1383,83 @@ export async function startGatewaySession({
   }
 }
 
-export function buildVerificationPrompt({ inputPath, outputPath, cliPath = CLI_PATH, configPath, maxGatewayCalls = null }) {
+function formatStage0QuickBrief(preflight, knowledgeCatalog) {
+  const snapshots = preflight?.snapshots && typeof preflight.snapshots === 'object' ? preflight.snapshots : null
+  const baseline = preflight?.baseline && typeof preflight.baseline === 'object' ? preflight.baseline : null
+  const snapshotEntries = snapshots ? Object.entries(snapshots) : []
+  const baselineParts = baseline ? [
+    baseline.target_node ? `target_node=${baseline.target_node}` : '',
+    baseline.process ? `process=${baseline.process}` : '',
+    baseline.pid ? `pid=${baseline.pid}` : '',
+    baseline.binary_path ? `binary_path=${baseline.binary_path}` : '',
+  ].filter(Boolean) : []
+
+  if (snapshotEntries.length === 0 && baselineParts.length === 0) return ''
+
+  const lines = ['【Stage-0 实测快照速查（已在位，严禁重复敲命令摸底）】']
+  if (baselineParts.length > 0) {
+    lines.push(`- baseline: ${baselineParts.join(' | ')}`)
+  }
+  for (const [nodeId, snap] of snapshotEntries) {
+    if (!snap || typeof snap !== 'object') continue
+    const nics = Array.isArray(snap.available_data_nics) && snap.available_data_nics.length
+      ? snap.available_data_nics.join(', ')
+      : '无'
+    const ips = Array.isArray(snap.available_data_ips) && snap.available_data_ips.length
+      ? snap.available_data_ips.join(', ')
+      : '无'
+    const resolved = Array.isArray(snap.resolved_ports) && snap.resolved_ports.length
+      ? snap.resolved_ports.slice(0, 6).map(p => {
+          const pIps = Array.isArray(p.ips) && p.ips.length ? `/${p.ips.join(',')}` : ''
+          return `${p.id || p.logical_port || p.nic || '?'}(${p.nic || '-'}${pIps})`
+        }).join(', ')
+      : ''
+    const toolPaths = snap.tool_paths && typeof snap.tool_paths === 'object'
+      ? Object.entries(snap.tool_paths).slice(0, 8).map(([k, v]) => `${k}=${v}`).join(', ')
+      : ''
+    const parts = [
+      `data_nics=[${nics}]`,
+      `data_ips=[${ips}]`,
+      ...(resolved ? [`resolved_ports=[${resolved}]`] : []),
+      ...(toolPaths ? [`tool_paths={${toolPaths}}`] : []),
+    ]
+    lines.push(`- ${nodeId}: ${parts.join(' | ')}`)
+  }
+  if (knowledgeCatalog && typeof knowledgeCatalog === 'object') {
+    const topCardIds = Array.isArray(knowledgeCatalog.cards)
+      ? knowledgeCatalog.cards.slice(0, 6).map(c => c?.id).filter(Boolean)
+      : []
+    const matchedCount = Array.isArray(knowledgeCatalog.command_references?.matched_entries)
+      ? knowledgeCatalog.command_references.matched_entries.length
+      : 0
+    if (topCardIds.length > 0 || matchedCount > 0) {
+      lines.push(`- knowledge_catalog: Top卡片=[${topCardIds.join(', ') || '无'}] | command_references命中=${matchedCount}条`)
+    }
+  }
+  return lines.join('\n')
+}
+
+export function buildVerificationPrompt({ inputPath, outputPath, cliPath = CLI_PATH, configPath, maxGatewayCalls = null, preflight = null, knowledgeCatalog = null }) {
   const cli = `node "${posixPath(cliPath)}"`
   const cfgFlag = `--config "${posixPath(configPath)}"`
   const callCapSuffix = Number.isInteger(maxGatewayCalls) && maxGatewayCalls > 0 ? `（总调用上限 ${maxGatewayCalls} 次）` : ''
+  const quickBrief = formatStage0QuickBrief(preflight, knowledgeCatalog)
   return [
     '你正在执行 pangea-verify 多节点真机核验任务。所有远端 SSH 与管理面 REST 操作必须通过受控网关 CLI 执行，严禁尝试直连或读取凭据。',
     `任务输入 JSON：${posixPath(inputPath)}（含多节点拓扑角色与保护边界、Stage-0 基线及 preflight.snapshots 实时网卡/卡槽位映射/守护进程/工具路径快照、待核验目标及已匹配的 Knowledge Pack 原子能力与命令参考）。`,
     `最终结果 JSON 写入路径：${posixPath(outputPath)}。`,
+    ...(quickBrief ? ['', quickBrief] : []),
     '',
     `网关物理阀门与提速安全纪律${callCapSuffix}：`,
     '1. 先读取任务输入 JSON 中的 preflight.snapshots（已采集各节点网卡状态、IP 分布、port_map 卡槽位映射、resolved_ports 已解析卡槽端口、discovered_daemons 业务进程与 tool_paths 工具路径），禁止重复执行 ip a / ip link / which 等冗余探活；确需补充多项只读检查时，优先合并为单次脚本通过 --cmd-file 执行。',
-    '2. 严禁操作或向任何节点的管理面网口/IP（protected.mgmt_nics / mgmt_ips）与系统盘（boot_disks）发起业务建链、打流或故障注入。业务端口优先使用 preflight.snapshots[node].resolved_ports（卡槽位自动映射）及 available_data_nics / available_data_ips：当 enforce_in_use_lock=false（默认非管理口开放模式）时，所有非管理网口与非管理 IP 均允许直接用于测试，严禁因 test_resources.data_nics 留空而误判 blocked；仅当 enforce_in_use_lock=true 且 available_data_nics / available_data_ips 为空时，才因缺少隔离测试口输出 blocked。',
-    '3. 会话初始处于 PROBE_READONLY（物理只读锁）阶段；在执行任何状态变更、发包激励、挂桩或业务网卡/块设备操作前，必须先调用 register-cleanup 登记对偶恢复命令（多项恢复动作优先使用 --items-file 一次性批量登记；若操作本身完全自恢复无需额外回滚，可传 --kind noop --desc 说明原因），网关才会解锁进入 ARMED 阶段：',
+    '2. 乐观直达执行纪律（读到命令直接干，遇错再修）：若 knowledge_catalog（cards 或 command_references）或任务输入已给出交互命令且所需工具已在 tool_paths 就位，跳过单独的只读试探回合——首轮直接调用 register-cleanup（清理命令可带 `|| true` 幂等兜底）解锁 ARMED，并用单个 --cmd-file 脚本合并完成「前置检查/建业务 + 控桩/激励 + 观测读取」，仅在实际报错或未命中时再针对性排障。',
+    '3. 严禁操作或向任何节点的管理面网口/IP（protected.mgmt_nics / mgmt_ips）与系统盘（boot_disks）发起业务建链、打流或故障注入。业务端口优先使用 preflight.snapshots[node].resolved_ports（卡槽位自动映射）及 available_data_nics / available_data_ips：当 enforce_in_use_lock=false（默认非管理口开放模式）时，所有非管理网口与非管理 IP 均允许直接用于测试，严禁因 test_resources.data_nics 留空而误判 blocked；仅当 enforce_in_use_lock=true 且 available_data_nics / available_data_ips 为空时，才因缺少隔离测试口输出 blocked。',
+    '4. 会话初始处于 PROBE_READONLY（物理只读锁）阶段；在执行任何状态变更、发包激励、挂桩或业务网卡/块设备操作前，必须先调用 register-cleanup 登记对偶恢复命令（多项恢复动作优先使用 --items-file 一次性批量登记；若操作本身完全自恢复无需额外回滚，可传 --kind noop --desc 说明原因），网关才会解锁进入 ARMED 阶段：',
     `   ${cli} register-cleanup ${cfgFlag} --items-file "<cleanup_items.json路径>"`,
     `   ${cli} register-cleanup ${cfgFlag} --target <node_id> --cmd "<恢复命令>" --desc "<说明>"`,
     `   ${cli} register-cleanup ${cfgFlag} --target <node_id> --kind http --method DELETE --path "/api/..." --desc "<说明>"`,
     `   ${cli} register-cleanup ${cfgFlag} --target <node_id> --kind noop --desc "<无需回滚原因>"`,
-    '4. 可用执行命令：',
+    '5. 可用执行命令：',
     `   ${cli} status ${cfgFlag}`,
     `   ${cli} exec ${cfgFlag} --target <node_id> --cmd "<命令>" [--cmd-file "<脚本路径>"] [--timeout-ms 60000]`,
     `   ${cli} bg-start ${cfgFlag} --target <node_id> --cmd "<后台命令>" [--cmd-file "<脚本路径>"]`,
@@ -1921,6 +1980,8 @@ export class VerificationHarness {
           cliPath: CLI_PATH,
           configPath: gatewayConfigPath,
           maxGatewayCalls: effectiveMaxCalls,
+          preflight: record.preflight,
+          knowledgeCatalog,
         })
         const targetKeys = record.targets.map(t => t.target_key)
         const requireNonZeroHits = record.mode === 'fault_injection' && Array.isArray(points) && points.length > 0

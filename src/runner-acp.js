@@ -216,7 +216,7 @@ export async function buildBatchKnowledgeContext({
     for (const dir of refDirs) {
       const layer = dir === merged.official_dir && dir !== merged.local_dir ? 'official' : 'local'
       const pack = new KnowledgePack(dir)
-      const q = await pack.queryCommandReferences({ keywords, topologyTags: envTags, limit: 25 }).catch(() => ({ sheets: [], matched_entries: [] }))
+      const q = await pack.queryCommandReferences({ keywords, topologyTags: envTags, limit: 40 }).catch(() => ({ sheets: [], matched_entries: [] }))
       for (const s of q.sheets || []) {
         allSheets.set(s.id, { ...s, layer })
       }
@@ -228,7 +228,7 @@ export async function buildBatchKnowledgeContext({
     }
     refQuery = {
       sheets: [...allSheets.values()],
-      matched_entries: allMatched.slice(0, 30),
+      matched_entries: allMatched.slice(0, 45),
     }
   }
 
@@ -243,7 +243,7 @@ export async function buildBatchKnowledgeContext({
     ...(packRoot ? { pack_root: packRoot } : {}),
     ...(officialRoot && officialRoot !== packRoot ? { official_pack_root: officialRoot } : {}),
     read_only_batch_policy: '只允许只读消费 verified/human_attested 正式能力卡、domain_presets 先验交互规范与 reference 操作命令参考表；严禁跑批中途改写官方或本地知识包文件。',
-    applicability_policy: '每张能力卡和参考表均可能仅适用于特定组网/前提（见 topology_tags 与 environment_scope）。Top 命中卡片已直接内联完整 precheck/execute/verify_effect/cleanup 步骤模板，优先按模板参数化复用；若 precheck 或环境探活表明当前组网不适用，请直接跳过（not_applicable），不要误记为 card_feedback 失配；仅在适用前提满足但命令/参数在当前固件失效时才记入 card_feedback。reference 级参考表未经当前环境实证，执行前须先以只读命令核对路径与参数。',
+    applicability_policy: '每张能力卡和参考表均可能仅适用于特定组网/前提（见 topology_tags 与 environment_scope）。Top 命中卡片已直接内联完整 precheck/execute/verify_effect/cleanup 步骤模板，command_references 已内联匹配操作命令；只要所需工具已在 preflight.snapshots.*.tool_paths 就位，严禁先单独跑只读命令试探语法或核对参数——应直接 register-cleanup 解锁 ARMED 并用 --cmd-file 合并执行“前置检查+激励+观测”，遇错再按回显排障。若 precheck 或组网前提表明当前环境不适用，请直接跳过（not_applicable），不要误记为 card_feedback 失配；仅在适用前提满足但正式卡片命令/参数在当前固件失效时才记入 card_feedback。',
     cards,
     ...(domainPresets.length ? { domain_presets: domainPresets } : {}),
     ...(refQuery.sheets.length ? { command_references: refQuery } : {}),
