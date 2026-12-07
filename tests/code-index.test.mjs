@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
@@ -107,3 +107,91 @@ test('scanSourceCli extracts CLI macros and inject points and maps them by sourc
     await rm(tempDir, { recursive: true, force: true })
   }
 })
+
+test('indexPythonAutomation falls back to system Python when PANGEA_PYTHON fails with exit code 9009 stub', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-py-fallback-'))
+  const prevEnv = process.env.PANGEA_PYTHON
+  try {
+    const legacyDir = path.join(tempDir, 'legacy_auto')
+    await mkdir(legacyDir, { recursive: true })
+    await writeFile(path.join(legacyDir, 'sample.py'), [
+      'class SampleTask:',
+      '    def run(self):',
+      '        return "ip link show"',
+    ].join('\n'), 'utf8')
+
+    const stubPath = path.join(tempDir, 'py-stub-9009.mjs')
+    await writeFile(stubPath, [
+      '#!/usr/bin/env node',
+      'process.stderr.write("Python was not found; run without arguments to install from the Microsoft Store.\\n")',
+      'process.exit(9009)',
+    ].join('\n'), 'utf8')
+    await chmod(stubPath, 0o755)
+
+    process.env.PANGEA_PYTHON = stubPath
+    const res = await indexPythonAutomation(legacyDir)
+    assert.equal(res.scanned_files, 1)
+    assert.deepEqual(res.class_hierarchy.SampleTask.bases, [])
+  } finally {
+    if (prevEnv === undefined) delete process.env.PANGEA_PYTHON
+    else process.env.PANGEA_PYTHON = prevEnv
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('indexPythonAutomation prefers PANGEA_PYTHON wrapper when configured', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-py-env-'))
+  const prevEnv = process.env.PANGEA_PYTHON
+  try {
+    const legacyDir = path.join(tempDir, 'legacy_auto')
+    await mkdir(legacyDir, { recursive: true })
+    await writeFile(path.join(legacyDir, 'sample.py'), [
+      'class EnvTask:',
+      '    def ping(self):',
+      '        return "curl http://127.0.0.1/health"',
+    ].join('\n'), 'utf8')
+
+    const markerPath = path.join(tempDir, 'wrapper-invoked.txt')
+    const wrapperPath = path.join(tempDir, 'py-wrapper.mjs')
+    await writeFile(wrapperPath, [
+      '#!/usr/bin/env node',
+      "import { writeFileSync } from 'node:fs'",
+      "import { spawnSync } from 'node:child_process'",
+      `writeFileSync(${JSON.stringify(markerPath)}, 'invoked', 'utf8')`,
+      "const res = spawnSync('python3', process.argv.slice(2), { stdio: 'inherit' })",
+      'process.exit(res.status ?? 1)',
+    ].join('\n'), 'utf8')
+    await chmod(wrapperPath, 0o755)
+
+    process.env.PANGEA_PYTHON = wrapperPath
+    const res = await indexPythonAutomation(legacyDir)
+    assert.equal(res.scanned_files, 1)
+    assert.ok(res.class_hierarchy.EnvTask)
+    assert.equal(await readFile(markerPath, 'utf8'), 'invoked')
+  } finally {
+    if (prevEnv === undefined) delete process.env.PANGEA_PYTHON
+    else process.env.PANGEA_PYTHON = prevEnv
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+
+test('indexPythonAutomation rejects immediately when explicit pythonBin is invalid without falling back', async () => {
+  const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-py-explicit-'))
+  try {
+    const legacyDir = path.join(tempDir, 'legacy_auto')
+    await mkdir(legacyDir, { recursive: true })
+    await writeFile(path.join(legacyDir, 'sample.py'), 'class Dummy:\n    pass\n', 'utf8')
+
+    await assert.rejects(
+      () => indexPythonAutomation(legacyDir, { pythonBin: '/nonexistent/python-explicit' }),
+      err => {
+        assert.match(err.message, /\/nonexistent\/python-explicit/)
+        assert.doesNotMatch(err.message, /python3/)
+        return true
+      },
+    )
+  } finally {
+    await rm(tempDir, { recursive: true, force: true })
+  }
+})
+

@@ -41,6 +41,8 @@ function runPythonScript(pythonBin, args, { timeoutMs = 30_000 } = {}) {
         if (error) {
           const err = new Error((stderr || error.message || '').trim())
           err.code = error.code
+          err.stderr = String(stderr || '')
+          err.stdout = String(stdout || '')
           reject(err)
         } else {
           resolve(String(stdout || ''))
@@ -62,17 +64,24 @@ export async function indexPythonAutomation(rootDir, {
   if (query) scriptArgs.push('--query', String(query))
   if (topoOnly) scriptArgs.push('--topo-only')
 
-  const candidates = pythonBin ? [pythonBin] : ['python3', 'python']
+  const explicitBin = String(pythonBin ?? '').trim()
+  const envBin = String(process.env.PANGEA_PYTHON ?? '').trim()
+  const defaultBins = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']
+  const candidates = explicitBin
+    ? [explicitBin]
+    : [...new Set([envBin, ...defaultBins].filter(Boolean))]
+
   let lastError = null
   for (const bin of candidates) {
+    let stdout
     try {
-      const stdout = await runPythonScript(bin, scriptArgs)
-      return JSON.parse(stdout)
+      stdout = await runPythonScript(bin, scriptArgs)
     } catch (error) {
       lastError = error
-      if (error?.code === 'ENOENT') continue
+      if (!explicitBin || error?.code === 'ENOENT') continue
       throw error
     }
+    return JSON.parse(stdout)
   }
   throw new Error(`无法启动 Python AST 探针（已尝试 ${candidates.join(', ')}）：${lastError?.message || 'not found'}`)
 }
