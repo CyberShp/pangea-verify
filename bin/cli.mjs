@@ -3,9 +3,7 @@ import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import { KnowledgePack } from '../src/knowledge.js'
 import { indexPythonAutomation, saveCodeMap, scanSourceCli } from '../src/code-index.js'
-import { TrainerMcpServer, serveMcpStdio } from '../src/mcp-server.js'
 import { TopologyStore, adaptTopologyFile, normalizeTopology } from '../src/topology.js'
-import { runGatewayDaemon, startDetachedGatewaySession } from '../src/session-daemon.js'
 
 function parseArgs(argv) {
   const [command, ...rest] = argv
@@ -50,6 +48,7 @@ async function callGateway(endpoint, body, configPath) {
   if (!response.ok) {
     const err = new Error(data?.error || `gateway HTTP ${response.status}`)
     err.payload = data
+    if (typeof data?.outcome === 'string') err.outcome = data.outcome
     throw err
   }
   return data
@@ -69,13 +68,21 @@ async function readJsonFlag(flags, fileKey, inlineKey) {
 async function main() {
   const { command, flags } = parseArgs(process.argv.slice(2))
   if (!command) {
-    throw new Error('usage: pangea-verify <status|exec|bg-start|bg-read|bg-stop|interactive|http|register-cleanup|run-cleanups|kp-catalog|kp-card|kp-draft|kp-promote|kp-attest|kp-feedback> ...')
+    throw new Error('usage: pangea-verify <learn-precision|run-precision|rehearse-precision|status|exec|bg-start|bg-read|bg-stop|interactive|http|register-cleanup|run-cleanups|kp-catalog|kp-card|kp-draft|kp-promote|kp-attest|kp-feedback> ...')
   }
 
   const cfg = flags.config
   let result
 
-  if (command === 'status') {
+  if (command === 'rehearse-precision') {
+    if (process.argv.length !== 3) throw new Error('rehearse-precision accepts only JSON on stdin')
+    const { rehearsalCommand } = await import('../src/precision-rehearsal.js')
+    result = await rehearsalCommand(process.stdin)
+  } else if (command === 'learn-precision' || command === 'run-precision') {
+    if ((command === 'run-precision') !== Boolean(flags.operation)) throw new Error('run-precision requires --operation')
+    const { precisionCommand } = await import('../src/precision.js')
+    result = await precisionCommand(flags, (route,body)=>callGateway(route,body,cfg))
+  } else if (command === 'status') {
     result = await callGateway('/status', {}, cfg)
   } else if (command === 'exec') {
     result = await callGateway('/exec', {
@@ -227,6 +234,7 @@ async function main() {
       result = { saved: false, topology_id: normalized.id, nodes: Object.keys(normalized.nodes) }
     }
   } else if (command === 'session-start') {
+    const { startDetachedGatewaySession } = await import('../src/session-daemon.js')
     result = await startDetachedGatewaySession({
       storePath: flags.store,
       topologyId: flags['topo-id'] || flags.topo,
@@ -239,6 +247,7 @@ async function main() {
       run_cleanups: flags['run-cleanups'] !== 'false',
     }, cfg)
   } else if (command === '__session-daemon') {
+    const { runGatewayDaemon } = await import('../src/session-daemon.js')
     await runGatewayDaemon({
       storePath: flags.store,
       topologyId: flags['topo-id'],
@@ -265,6 +274,7 @@ async function main() {
     }
     result = { ...scanned, ...(savedPath ? { saved_path: savedPath } : {}) }
   } else if (command === 'mcp') {
+    const { TrainerMcpServer, serveMcpStdio } = await import('../src/mcp-server.js')
     const server = new TrainerMcpServer({
       storePath: flags.store,
       packDir: flags.pack,
@@ -283,6 +293,8 @@ main().catch(error => {
   process.stderr.write(`${JSON.stringify({
     ok: false,
     error: error instanceof Error ? error.message : String(error),
+    ...(error?.outcome==='recovery'&&error?.cause ? {prior_error:error.cause.message}:{}),
+    ...(error?.outcome ? {outcome:error.outcome}:{}),
     ...(error?.payload ? { details: error.payload } : {}),
   })}\n`)
   process.exit(1)

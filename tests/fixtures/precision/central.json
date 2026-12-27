@@ -1,0 +1,8 @@
+{
+  "deployment": "集中式",
+  "primary": "arrayA",
+  "peer": "arrayB",
+  "port": "port02",
+  "switch": "fabricA",
+  "uplink": "eth02"
+}
