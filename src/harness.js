@@ -727,6 +727,9 @@ export async function startGatewaySession({
   actorPhaseLabel = 'worker',
   signal = null,
   onStateChange = null,
+  isRequestIntakeClosed = null,
+  isDuplicateObservation = null,
+  beforeWorkerRequest = null,
   idleTimeoutMs = 0,
   onShutdown = null,
 } = {}) {
@@ -1040,8 +1043,19 @@ export async function startGatewaySession({
         return respond(401, { error: 'unauthorized' })
       }
       const body = await readBodyJson(req)
+      // A worker can outlive its final reply. Check after reading the whole
+      // request, before changing state, registering recovery, or dispatching.
+      // Host-owned cleanup uses the session API and must remain available.
+      if (isRequestIntakeClosed?.()) {
+        return respond(409, { error: '核验执行会话正在释放，已停止接收新业务请求' })
+      }
       const route = new URL(req.url || '/', 'http://127.0.0.1').pathname
       bumpIdleTimer()
+      const pending = route !== '/status' && beforeWorkerRequest?.()
+      if (pending) {
+        await pending
+        if (isRequestIntakeClosed?.()) return respond(409, { error: '核验执行会话正在释放' })
+      }
 
       if (route === '/status') {
         return respond(200, {
@@ -1162,6 +1176,10 @@ export async function startGatewaySession({
         return respond(200, { ok: report.status === 'ok', ...report })
       }
 
+      if (route === '/exec' && isDuplicateObservation && await isDuplicateObservation(body)) {
+        return respond(409, { error: '已有首读回执，请复用。新时点须指定对应的用例和步骤' })
+      }
+      if (isRequestIntakeClosed?.()) return respond(409, { error: '核验执行会话正在释放' })
       if (['/exec', '/bg-start', '/interactive', '/http'].includes(route)) {
         if (effectiveMaxCalls !== null && callsUsed >= effectiveMaxCalls) {
           return respond(429, { error: `已达到单次会话网关调用上限（${effectiveMaxCalls} 次），请立即基于已有真实证据收口` })
@@ -1372,6 +1390,7 @@ export async function startGatewaySession({
     transcriptPath,
     gatewayConfigPath,
     validCommandIds,
+    supportsObservationGuard: true,
     getPhase: () => phase,
     getCallsUsed: () => callsUsed,
     getRegisteredCleanups: () => [...registeredCleanups],
