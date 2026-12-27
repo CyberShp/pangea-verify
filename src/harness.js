@@ -1,4 +1,6 @@
 import { OutputArchive } from './output-archive.js'
+import { precisionAccess } from './precision-permit.js'
+import { runHostedOperation } from './precise-runtime.js'
 import { createServer } from 'node:http'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { appendFile, chmod, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
@@ -8,6 +10,8 @@ import { redactTopology } from './topology.js'
 import { evaluateCommandSafety, evaluateHttpSafety } from './safety-policy.js'
 import { SshTransport } from './transport-ssh.js'
 import { HttpTransport } from './transport-http.js'
+import { openJournal, readJournal, topologyRoute, exclusiveSet, recoveryKey as localRecoveryKey } from './precision-journal.js'
+import { checkAck, validateAck, validateSkipOnExit, confirmedRefusal } from './precision-ack.js'
 
 const CLI_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'bin', 'cli.mjs')
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/
@@ -730,7 +734,17 @@ export async function startGatewaySession({
   onStateChange = null,
   idleTimeoutMs = 0,
   onShutdown = null,
+  exclusiveTargets = [],
+  recoveryKey,
+  requireObservedEffect = false,
+  journalLockDir,
+  authorizePrecision,
+  precisionReplay,
+  recoveryPoll,
+  takeover = null,
 } = {}) {
+  const exclusive = exclusiveSet(exclusiveTargets)
+  const key = localRecoveryKey(recoveryKey)
   if (!resolvedTopology?.nodes) throw new Error('resolvedTopology 不能为空')
   if (!transcriptPath) throw new Error('transcriptPath 不能为空')
   await mkdir(path.dirname(transcriptPath), { recursive: true })
@@ -742,6 +756,7 @@ export async function startGatewaySession({
         id,
         {
           ...n,
+          ...((authorizePrecision||precisionReplay)&&n.ssh?{ssh:{...n.ssh}}:{}),
           protected: {
             mgmt_ips: [...(n.protected?.mgmt_ips || [])],
             mgmt_nics: [...(n.protected?.mgmt_nics || [])],
@@ -762,6 +777,8 @@ export async function startGatewaySession({
   }
 
   const effectiveMaxCalls = Number.isInteger(maxCalls) && maxCalls > 0 ? maxCalls : null
+  const access=precisionAccess({sessionId,topology:runtimeTopology,exclusive,authorizePrecision,precisionReplay,takeover})
+  await access.renew()
   const ssh = new SshTransport(runtimeTopology)
   const httpTransport = new HttpTransport(runtimeTopology)
   const validCommandIds = new Set()
@@ -835,6 +852,17 @@ export async function startGatewaySession({
   }
 
   const output = new OutputArchive(transcriptPath)
+  let postFailureRows
+  const writeTranscript = async (rows, stored) => {
+    const writeOp = transcriptChain.then(async () => {
+      await stored
+      const lines = rows.map(row => JSON.stringify(row) + '\n').join('')
+      await appendFile(transcriptPath, lines, 'utf8')
+    })
+    transcriptChain = writeOp.catch(() => {})
+    await writeOp
+  }
+
   const appendTranscript = async (entry, result, capture) => {
     seq += 1
     const commandId = `cmd-${String(seq).padStart(4, '0')}`
@@ -847,22 +875,23 @@ export async function startGatewaySession({
       ...entry,
     }
     const stored = output.save(signed, result, capture)
-    const writeOp = transcriptChain.then(async () => {
+    if (postFailureRows && entry.phase === 'observe') {
       await stored
-      await appendFile(transcriptPath, `${JSON.stringify(signed)}\n`, 'utf8')
-    })
-    transcriptChain = writeOp.catch(() => {})
-    await writeOp
+      postFailureRows.push(signed)
+    } else {
+      await writeTranscript([signed], stored)
+    }
     return signed
   }
 
-  const execSshInternal = async (target, command, { timeoutMs = 60_000, enforceSafety = true, safetyPhase = phase, phaseLabel = actorPhaseLabel, execSignal = signal } = {}) => {
+  const execSshInternal = async (target, command, { timeoutMs = 60_000, enforceSafety = true, safetyPhase = phase, phaseLabel = actorPhaseLabel, execSignal = signal, recoveryAck, refusal, sourceCleanup = false } = {}) => {
     const node = requireNode(target)
     if (enforceSafety) {
       const check = evaluateCommandSafety(command, { phase: safetyPhase, node, topology: runtimeTopology })
       if (check.blocked) {
         const signed = await appendTranscript({
           phase: phaseLabel,
+          ...(sourceCleanup ? { source_phase:'cleanup' } : {}),
           gate_phase: safetyPhase,
           target: node.id,
           kind: 'exec',
@@ -879,10 +908,35 @@ export async function startGatewaySession({
         return signed
       }
     }
+    if(safetyPhase==='armed'&&!exclusive.has(node.id))await journal.legacy(node.id)
+    if(access.mode==='host'&&safetyPhase!=='preflight'){
+      const kind=['cleanup','observe'].includes(phaseLabel)?phaseLabel:safetyPhase==='armed'?'change':'query'
+      try {
+        await access.check(kind,node.id,command)
+      } catch {
+        // A refusal before transport is terminal evidence of non-dispatch.
+        // In particular, a refused cleanup is safe to re-evaluate on takeover.
+        return appendTranscript({
+          phase:phaseLabel,gate_phase:safetyPhase,target:node.id,kind:'exec',command,
+          blocked:true,code:'PERMIT_REFUSED',success:false,exit_code:null,duration_ms:0,
+          stdout:'',stderr:'',error:'执行许可已过期、已撤回或未覆盖当前指令',
+        })
+      }
+    }
     const capture = output.capture()
     const res = await ssh.exec(node.id, command, { timeoutMs, signal: execSignal, capture })
+    // Withdraw only this in-flight registration, while pendingWrite still
+    // excludes concurrent sends and recovery. Even a later transcript failure
+    // must not cause teardown of an already existing resource.
+    const skipped = refusal && confirmedRefusal(res, refusal.codes)
+    if (skipped) await refusal.withdraw()
+    // Match the wire response before transcript formatting. A clipped
+    // transcript cannot serve as proof, even if its retained suffix matches.
+    const verifyAck = recoveryAck && recoveryAck.mode !== 'ignore'
+    const truncated = typeof res.stdout === 'string' && res.stdout.length > MAX_TRANSCRIPT_FIELD
     return await appendTranscript({
       phase: phaseLabel,
+      ...(sourceCleanup ? { source_phase:'cleanup' } : {}),
       gate_phase: safetyPhase,
       target: node.id,
       kind: 'exec',
@@ -894,6 +948,10 @@ export async function startGatewaySession({
       duration_ms: res.duration_ms ?? 0,
       stdout: truncateOutput(res.stdout),
       stderr: truncateOutput(res.stderr),
+      ...(skipped ? { cleanup_skipped: true } : {}),
+      ...(truncated ? { stdout_truncated: true } : {}),
+      ...(res.stderr?.length > MAX_TRANSCRIPT_FIELD ? { stderr_truncated: true } : {}),
+      ...(verifyAck ? { ack_matches: !truncated && checkAck(recoveryAck, res.stdout), stdout_truncated: truncated } : {}),
       ...(res.error ? { error: res.error } : {}),
     }, res, capture)
   }
@@ -922,6 +980,7 @@ export async function startGatewaySession({
         })
       }
     }
+    if(safetyPhase==='armed'&&!exclusive.has(node.id))await journal.legacy(node.id)
     const capture = output.capture()
     const res = await httpTransport.request(node.id, { ...reqSpec, method, path: reqPath, signal: execSignal, capture })
     return await appendTranscript({
@@ -942,7 +1001,30 @@ export async function startGatewaySession({
     }, res, capture)
   }
 
-  const executeRegisteredCleanups = async ({ onlyPending = true, retryFailed = false } = {}) => {
+  // A paired write may still be in flight if the worker loses its HTTP
+  // connection. Never run recovery against that write until it has settled.
+  const journal=openJournal({
+    dir:path.dirname(transcriptPath),
+    lockDir:journalLockDir||path.join(path.dirname(transcriptPath),'resource-locks'),
+    sessionId,key,topology:runtimeTopology,exclusive,exec:execSshInternal,loaded:takeover,
+    requireObservedEffect:requireObservedEffect||access.mode==='host',getPermit:access.current,
+    recoveryPoll:access.mode==='host'?(recoveryPoll??{attempts:3,intervalMs:200}):undefined,
+  })
+  let pendingWrite = null
+  let pendingRecovery = null
+  const executeRegisteredCleanups = async options => {
+    // A disconnected worker and session teardown can request recovery
+    // concurrently. Serialize them so onlyPending sees the first receipt.
+    while (pendingRecovery) await pendingRecovery
+    pendingRecovery = recover(options)
+    try {
+      return await pendingRecovery
+    } finally {
+      pendingRecovery = null
+    }
+  }
+  const recover = async ({ onlyPending = true, retryFailed = false } = {}) => {
+    if (pendingWrite) await pendingWrite
     const steps = []
     let allOk = true
     const items = [...registeredCleanups].reverse()
@@ -983,6 +1065,16 @@ export async function startGatewaySession({
       }
       try {
         let res
+        if (item.journal_id) {
+          const step=await journal.restore(item)
+          item.last_step=step
+          item.attempted=true
+          item.succeeded=step.ok
+          item.executed=!step.skipped
+          if (!step.ok) allOk=false
+          steps.push(step)
+          continue
+        }
         if (item.kind === 'http') {
           res = await execHttpInternal(item.target, item.http_request, {
             enforceSafety: true,
@@ -997,9 +1089,14 @@ export async function startGatewaySession({
             safetyPhase: 'armed',
             phaseLabel: 'cleanup',
             execSignal: null,
+            recoveryAck: item.ack,
           })
         }
-        const ok = Boolean(res.success)
+        // Keep transport success and exit code as observed. The recovery
+        // step separately reports whether the device confirmed this change.
+        const verifyAck = item.ack && item.ack.mode !== 'ignore'
+        const ok = Boolean(res.success) && (!verifyAck ||
+          (res.exit_code === 0 && !res.timed_out && res.ack_matches === true))
         item.attempted = true
         item.succeeded = ok
         item.executed = ok
@@ -1009,6 +1106,8 @@ export async function startGatewaySession({
           description: item.description,
           command_id: res.command_id,
           ok,
+          ...(verifyAck ? { ack_matches: res.ack_matches === true } : {}),
+          ...(verifyAck && res.success && !ok ? { error: res.stdout_truncated ? '恢复回显已截断' : '恢复回显未通过核对' } : {}),
           ...(res.exit_code !== undefined ? { exit_code: res.exit_code } : {}),
           ...(res.status_code !== undefined ? { status_code: res.status_code } : {}),
           ...(res.error ? { error: res.error } : {}),
@@ -1035,6 +1134,8 @@ export async function startGatewaySession({
     return { status: allOk ? 'ok' : 'failed', steps }
   }
 
+  let closed = false
+  let stopping = false
   const server = createServer(async (req, res) => {
     const respond = (code, payload) => {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' })
@@ -1049,7 +1150,17 @@ export async function startGatewaySession({
       const body = await readBodyJson(req)
       const route = new URL(req.url || '/', 'http://127.0.0.1').pathname
       bumpIdleTimer()
+      return await dispatch(route,body,respond)
+    } catch (error) {
+      return respond(error.statusCode ?? 400, {
+        error: error instanceof Error ? error.message : String(error),
+        outcome:error.outcome,
+      })
+    }
+  })
 
+  // Internal execution never exposes the raw command gateway to a worker.
+  async function dispatch(route,body,respond,internal=false) {
       if (route === '/status') {
         return respond(200, {
           ok: true,
@@ -1058,6 +1169,13 @@ export async function startGatewaySession({
           calls_used: callsUsed,
           max_calls: effectiveMaxCalls,
           registered_cleanups_count: registeredCleanups.length,
+          ...(access.mode?{precision_access:access.mode==='loopback'?'loopback-hosted':'host'}:{}),
+          semantic_receipts: 1,
+          state_receipts: 1,
+          observation_receipts: 1,
+          failure_probe_receipts: 1,
+          require_observed_effect:journal.strict,
+          exclusive_targets: [...exclusive],
           nodes: Object.fromEntries(Object.entries(runtimeTopology.nodes).map(([id, n]) => [id, {
             role: n.role,
             has_ssh: Boolean(n.ssh),
@@ -1066,7 +1184,32 @@ export async function startGatewaySession({
         })
       }
 
-      if (route === '/register-cleanup') {
+      if (takeover || closed || stopping || (pendingRecovery && route !== '/run-cleanups' && route !== '/shutdown')) {
+        return respond(409,{error:'恢复期间禁止下发业务操作'})
+      }
+      if (pendingWrite && route !== '/run-cleanups' && route !== '/shutdown') {
+        return respond(409, { error: '正在发送已绑定恢复动作的命令' })
+      }
+      const issue=journal.writeIssue()
+      if(issue && route!=='/run-cleanups' && route!=='/shutdown'){
+        return respond(409,{error:issue+'，只允许恢复和关闭会话'})
+      }
+      if(access.mode&&!internal){
+        if(route==='/precision/run'){
+          const precisionReplay=access.mode==='loopback'
+          if(!precisionReplay)access.claim()
+          const invoke=(key,input)=>dispatch(key,input,(status,payload)=>{
+            if(status>=400)throw serviceError(payload?.error||'操作执行失败',status)
+            return payload
+          },true)
+          const result=await runHostedOperation(body,{gateway:invoke,signal,precisionReplay,
+            admit:precisionReplay?access.admitReplay:access.admit})
+          return respond(200,result)
+        }
+        // A successful simulation must never enable a raw command channel.
+        return respond(403,{error:'专用会话只接受获准的迁移操作'})
+      }
+      if (route === '/register-cleanup' || route === '/exec-with-cleanup') {
         const validateCleanupItem = rawItem => {
           if (!rawItem || typeof rawItem !== 'object' || Array.isArray(rawItem)) {
             return { status: 400, errorPayload: { error: 'cleanup item 必须是对象' } }
@@ -1076,6 +1219,10 @@ export async function startGatewaySession({
             node = requireNode(rawItem.target)
           } catch (err) {
             return { status: err.statusCode ?? 400, errorPayload: { error: err.message } }
+          }
+          if (route === '/register-cleanup' && (exclusive.has(node.id) || Object.hasOwn(rawItem,'guard') ||
+              registeredCleanups.some(entry=>entry.journal_id))) {
+            return { status:403, errorPayload:{error:'受控资源必须经原子变更及观察登记'} }
           }
           const kind = rawItem.kind === 'http' ? 'http' : rawItem.kind === 'noop' ? 'noop' : 'ssh'
           if (kind === 'noop') {
@@ -1135,6 +1282,115 @@ export async function startGatewaySession({
           }
         }
 
+        if (route === '/exec-with-cleanup') {
+          // Admission, recovery registration and dispatch are one gateway
+          // request. A failure before admission must never arm this step.
+          if (pendingRecovery || body.expected_count !== registeredCleanups.length || registeredCleanups.some(item => item.attempted)) {
+            return respond(409, { error: '网关恢复记录已变化，请使用独占会话' })
+          }
+          if (effectiveMaxCalls !== null && callsUsed >= effectiveMaxCalls) {
+            return respond(429, { error: '已达到单次会话网关调用上限' })
+          }
+          const undo = validateCleanupItem(body.undo)
+          if (undo.errorPayload) return respond(undo.status, undo.errorPayload)
+          validateSkipOnExit(body.undo.skipOnExit)
+          if (Object.hasOwn(body.undo, 'ack')) {
+            validateAck(body.undo.ack)
+            undo.entry.ack = body.undo.ack
+          }
+          const node = requireNode(body.target)
+          if (undo.entry.kind !== 'ssh' || undo.entry.target !== node.id ||
+              typeof body.command !== 'string' || !body.command.trim()) {
+            return respond(400, { error: '写入与 SSH 恢复动作必须配对且目标一致' })
+          }
+          const guarded = Object.hasOwn(body.undo, 'guard')
+          if (exclusive.has(node.id) !== guarded || (registeredCleanups.length && Boolean(registeredCleanups[0].journal_id)!==guarded)) {
+            return respond(403,{error:'独占授权与观测恢复协议不匹配'})
+          }
+          if(guarded) undo.entry.guard=body.undo.guard
+          const check = evaluateCommandSafety(body.command, { phase: 'armed', node, topology: runtimeTopology })
+          if (check.blocked) {
+            const denied = await appendTranscript({
+              phase: actorPhaseLabel, gate_phase: phase, target: node.id, kind: 'exec', command: body.command,
+              blocked: true, code: check.code, success: false, exit_code: null, duration_ms: 0,
+              stdout: '', stderr: '', error: check.reason,
+            })
+            return respond(403, denied)
+          }
+          const previous = phase
+          let releaseWrite
+          pendingWrite = new Promise(resolve => { releaseWrite = resolve })
+          try {
+            if (guarded) undo.entry.journal_id=await journal.begin(undo.entry,body.command)
+            else await journal.legacy(node.id)
+            registeredCleanups.push(undo.entry)
+            phase = 'armed'
+            callsUsed += 1
+            const rollback = async () => {
+              registeredCleanups.pop()
+              phase = previous
+              await onStateChange?.({ phase, callsUsed, registeredCleanups: [...registeredCleanups] })
+            }
+            try {
+              await onStateChange?.({ phase, callsUsed, registeredCleanups: [...registeredCleanups] })
+              signal?.throwIfAborted()
+            } catch (error) {
+              if(guarded)await journal.after(undo.entry.journal_id,{blocked:true})
+              else await rollback()
+              throw error
+            }
+            // The second safety check includes freshly acquired protections.
+            // Once dispatch starts, a missing reply cannot disarm recovery.
+            const signed = await execSshInternal(node.id, body.command, {
+              refusal: guarded ? null : { codes: body.undo.skipOnExit, withdraw: rollback },
+            })
+            if (guarded) {
+              // Only the selected receipt is visible to the exception handler.
+              // Keep the multi-read batch in order and append once the journal
+              // has accepted a receipt, before returning it to the caller.
+              const deliver=body.failure_probe===true&&signed.exit_code>0&&!signed.blocked
+              if(deliver)postFailureRows=[]
+              let state,extra={}
+              try {
+                state=await journal.after(undo.entry.journal_id,signed)
+                const probe=journal.postReceipt(undo.entry.journal_id)
+                if(deliver&&probe){
+                  const row=postFailureRows.find(r=>r.command_id===probe.command_id)
+                  if(!row)throw serviceError('缺少关联的故障查询回执',409)
+                  row.delivered_after_failure=signed.command_id
+                  extra={failure_probe:probe}
+                }
+              } finally {
+                const rows=postFailureRows
+                postFailureRows=undefined
+                if(rows?.length)await writeTranscript(rows)
+              }
+              return respond(signed.blocked?403:200,{...signed,...extra,state,cleanup_count:registeredCleanups.length})
+            }
+            if (signed.blocked) {
+              await rollback()
+              return respond(403, signed)
+            }
+            return respond(200, { ...signed, cleanup_count: registeredCleanups.length })
+          } finally {
+            pendingWrite = null
+            releaseWrite()
+          }
+        }
+
+        const reserveCleanups=async entries=>{
+          let done
+          pendingWrite=new Promise(resolve=>{done=resolve})
+          try {
+            for(const item of entries)if(item.kind!=='noop')await journal.legacy(item.target)
+            if(closed||stopping)throw serviceError('会话已关闭',409)
+            registeredCleanups.push(...entries)
+            phase='armed'
+          }finally{
+            pendingWrite=null
+            done()
+          }
+        }
         if (Array.isArray(body.items)) {
           if (body.items.length === 0) {
             return respond(400, { error: 'items 数组不能为空' })
@@ -1145,20 +1401,14 @@ export async function startGatewaySession({
             if (checkRes.errorPayload) return respond(checkRes.status, checkRes.errorPayload)
             validated.push(checkRes.entry)
           }
-          registeredCleanups.push(...validated)
-          if (phase === 'probe_readonly') {
-            phase = 'armed'
-          }
+          await reserveCleanups(validated)
           await onStateChange?.({ phase, callsUsed, registeredCleanups: [...registeredCleanups] })
           return respond(200, { ok: true, phase, added: validated.length, count: registeredCleanups.length })
         }
 
         const singleRes = validateCleanupItem(body)
         if (singleRes.errorPayload) return respond(singleRes.status, singleRes.errorPayload)
-        registeredCleanups.push(singleRes.entry)
-        if (phase === 'probe_readonly') {
-          phase = 'armed'
-        }
+        await reserveCleanups([singleRes.entry])
         await onStateChange?.({ phase, callsUsed, registeredCleanups: [...registeredCleanups] })
         return respond(200, { ok: true, phase, count: registeredCleanups.length })
       }
@@ -1169,6 +1419,11 @@ export async function startGatewaySession({
         return respond(200, { ok: report.status === 'ok', ...report })
       }
 
+      const protectedTarget=exclusive.has(String(body.target||'').trim())
+      if (protectedTarget && (['/bg-start','/interactive','/http'].includes(route) ||
+          (route==='/exec' && !['query','task'].includes(body.effect)))) {
+        return respond(403,{error:'独占目标拒绝未登记的操作'})
+      }
       if (['/exec', '/bg-start', '/interactive', '/http'].includes(route)) {
         if (effectiveMaxCalls !== null && callsUsed >= effectiveMaxCalls) {
           return respond(429, { error: `已达到单次会话网关调用上限（${effectiveMaxCalls} 次），请立即基于已有真实证据收口` })
@@ -1179,7 +1434,11 @@ export async function startGatewaySession({
 
       if (route === '/exec') {
         const clampedTimeout = Math.min(Math.max(Number(body.timeout_ms) || 60_000, 1000), 180_000)
-        const signed = await execSshInternal(body.target, String(body.command || ''), { timeoutMs: clampedTimeout })
+        const signed = await execSshInternal(body.target, String(body.command || ''), {
+          sourceCleanup: internal && access.mode==='loopback' && body.source_phase==='cleanup',
+          timeoutMs: clampedTimeout, safetyPhase: protectedTarget || body.effect==='query' ? 'probe_readonly' :
+            access.mode==='loopback' ? 'armed' : phase,
+        })
         return respond(signed.blocked ? 403 : 200, signed)
       }
 
@@ -1205,6 +1464,7 @@ export async function startGatewaySession({
           })
           return respond(403, signed)
         }
+        if(phase==='armed')await journal.legacy(node.id)
         const capture = output.capture()
         const job = await ssh.startBackground(node.id, cmd, { ownerId: sessionId, capture })
         const signed = await appendTranscript({
@@ -1285,6 +1545,7 @@ export async function startGatewaySession({
             return respond(403, signed)
           }
         }
+        if(phase==='armed')await journal.legacy(node.id)
         const capture = output.capture()
         const resInteractive = await ssh.interactive(node.id, exchanges, { signal, capture })
         const signed = await appendTranscript({
@@ -1321,7 +1582,8 @@ export async function startGatewaySession({
 
       if (route === '/shutdown') {
         clearTimeout(idleTimer)
-        const cleanup = body.run_cleanups === false
+        stopping = true
+        const cleanup = body.run_cleanups === false && !exclusive.size
           ? { status: 'skipped', steps: [] }
           : await executeRegisteredCleanups({ onlyPending: true })
         respond(200, {
@@ -1337,10 +1599,7 @@ export async function startGatewaySession({
       }
 
       return respond(404, { error: 'not-found' })
-    } catch (error) {
-      return respond(error.statusCode ?? 400, { error: error instanceof Error ? error.message : String(error) })
-    }
-  })
+  }
 
   await new Promise((resolve, reject) => {
     server.once('error', reject)
@@ -1354,7 +1613,6 @@ export async function startGatewaySession({
     try { await chmod(gatewayConfigPath, 0o600) } catch {}
   }
 
-  let closed = false
   closeHandle = async ({ runCleanups = true } = {}) => {
     if (closed) return null
     closed = true
@@ -1364,6 +1622,8 @@ export async function startGatewaySession({
     }
     try { server.closeAllConnections?.() } catch {}
     await new Promise(resolve => server.close(() => resolve()))
+    if (pendingWrite) await pendingWrite
+    if (pendingRecovery) await pendingRecovery
     try { await ssh.disposeOwner(sessionId) } catch {}
     for (const id of output.unreadJobs()) {
       const job = await ssh.readBackground(id).catch(() => null)
@@ -1377,9 +1637,14 @@ export async function startGatewaySession({
     if (runCleanups && registeredCleanups.length > 0) {
       cleanupReport = await executeRegisteredCleanups({ onlyPending: true })
     }
-    await ssh.closeAll()
-    await transcriptChain
-    await output.close()
+    try {
+      await journal.close()
+    } finally {
+      try { await ssh.closeAll() } finally {
+        await transcriptChain
+        await output.close()
+      }
+    }
     return cleanupReport
   }
   bumpIdleTimer()
@@ -1394,10 +1659,16 @@ export async function startGatewaySession({
     getPhase: () => phase,
     getCallsUsed: () => callsUsed,
     getRegisteredCleanups: () => [...registeredCleanups],
+    getWriteIssue: journal.writeIssue,
     applyRuntimeNodeProtection,
     execInternalSsh: execSshInternal,
     execInternalHttp: execHttpInternal,
     runCleanups: executeRegisteredCleanups,
+    async resume(digest) {
+      if (!takeover || registeredCleanups.length) throw serviceError('不能重复接管恢复',409)
+      registeredCleanups.push(...await journal.resume(digest))
+      return executeRegisteredCleanups()
+    },
     close: closeHandle,
   }
 }
@@ -1504,7 +1775,18 @@ function buildMarkerBinaryProbeCommand(marker) {
 }
 
 export class VerificationHarness {
-  constructor({ topologies, runWorker = null, maxGatewayCalls = null } = {}) {
+  #exclusive
+  #recoveryKey
+  #requireObservedEffect
+  #precision
+
+  constructor({ topologies, runWorker = null, maxGatewayCalls = null, exclusiveTargets = [], recoveryKey, requireObservedEffect = false, authorizePrecision, precisionReplay, recoveryPoll } = {}) {
+    this.#precision={authorizePrecision,precisionReplay:structuredClone(precisionReplay),recoveryPoll:structuredClone(recoveryPoll)}
+    this.#exclusive = exclusiveSet(exclusiveTargets)
+    this.#recoveryKey = localRecoveryKey(recoveryKey)
+    // Only the host knows whether a successful write can still be pending.
+    if(typeof requireObservedEffect!=='boolean')throw new TypeError('requireObservedEffect must be boolean')
+    this.#requireObservedEffect = requireObservedEffect
     this.topologies = topologies
     this.runWorker = runWorker
     this.maxGatewayCalls = Number.isInteger(maxGatewayCalls) && maxGatewayCalls > 0 ? maxGatewayCalls : null
@@ -1612,7 +1894,112 @@ export class VerificationHarness {
     return items.sort((a, b) => String(b.created_at || '').localeCompare(String(a.created_at || '')))
   }
 
+  // Discovery is read-only. Merely displaying a task never contacts a device.
+  async pendingRecoveries(dataRoot) {
+    const root=this.taskRoot(dataRoot)
+    const dirs=await readdir(root,{withFileTypes:true}).catch(e=>{if(e.code==='ENOENT')return []; throw e})
+    const pending=[]
+    for(const dir of dirs){
+      if(!dir.isDirectory()||!ID_RE.test(dir.name))continue
+      try {
+        const data=await readJournal(this.taskDir(dataRoot,dir.name),dir.name,this.#recoveryKey)
+        if(!data.complete) pending.push({
+          verifyId:dir.name,digest:data.digest,updated:data.updated,
+          resources:data.entries.filter(x=>!x.step?.ok).map(x=>({target:x.target,resource:x.guard.resource,
+            state:x.step?.state||x.state||'unknown',stage:x.stage,...(x.step?.error?{reason:x.step.error}:{})})),
+        })
+      } catch(e) {
+        if(e.code!=='ENOENT')pending.push({verifyId:dir.name,unverified:true,error:e.message})
+      }
+    }
+    return pending
+  }
+
+  // Explicit trusted-host API only. No worker-accessible URL can start a takeover.
+  async recoverTask({dataRoot,verifyId,resolved_topology:resolvedTopology,digest}) {
+    const dir=this.taskDir(dataRoot,verifyId)
+    const takeover=await readJournal(dir,verifyId,this.#recoveryKey)
+    if(takeover.complete || digest!==takeover.digest || this.active.has(path.resolve(dataRoot)+'\0'+verifyId))
+      throw serviceError('不能接管已完成、未授权或在途的操作',409)
+    if(!resolvedTopology?.nodes||topologyRoute(resolvedTopology)!==takeover.route ||
+      !takeover.entries.every(e=>this.#exclusive.has(e.target)))throw serviceError('目标身份或独占授权已变化',403)
+    const lockOwner=verifyId+'-resume-'+randomUUID()
+    const record=await this.readRecord(dataRoot,verifyId)
+    if(record.id!==verifyId || record.status==='unreadable')throw serviceError('任务记录异常',409)
+    const locked=this.acquireLocks(resolvedTopology,lockOwner)
+    let session
+    try {
+      const transcriptPath=path.join(dir,'recovery-'+randomUUID()+'.jsonl')
+      session=await startGatewaySession({
+        sessionId:verifyId,resolvedTopology,transcriptPath,
+        exclusiveTargets:[...this.#exclusive],recoveryKey:this.#recoveryKey,takeover,
+        requireObservedEffect:this.#requireObservedEffect,
+        authorizePrecision:this.#precision.authorizePrecision,
+        recoveryPoll:this.#precision.recoveryPoll,
+        journalLockDir:path.join(this.taskRoot(dataRoot),'..','resource-locks'),
+      })
+      const preflight=await this.runPreflight({record:{},resolvedTopology,session,signal:null})
+      if(!preflight.ok)throw serviceError('接管恢复预检失败',409)
+      const report=await session.resume(digest)
+      record.cleanup=report
+      record.recovery_audit={at:new Date().toISOString(),transcript:path.basename(transcriptPath),digest}
+      record.draft_verdicts=[]
+      if(record.status!=='cancelled')record.status='failed'
+      record.error=report.status==='ok'?'原执行已中止，资源已复核恢复':'原执行已中止，资源状态仍待核实'
+      await this.saveRecord(dataRoot,record)
+      return {...report,transcriptPath}
+    } finally {
+      try {await session?.close({runCleanups:false})}
+      finally {this.releaseLocks(locked,lockOwner)}
+    }
+  }
+
+  get #dedicated() {
+    return this.#precision.authorizePrecision !== undefined || this.#precision.precisionReplay !== undefined
+  }
+
+  #checkPreflightOptions(options) {
+    if (!this.#dedicated) return
+    const hasValue = key => {
+      const value = options[key]
+      return value != null && (Array.isArray(value) ? value.length > 0 : String(value).trim() !== '')
+    }
+    if ((options.mode && options.mode !== 'direct_case') ||
+        ['custom_probe_cmd', 'target_process', 'target_pid', 'target_binary', 'marker_strings', 'points', 'profiles'].some(hasValue)) {
+      throw serviceError('专用会话仅支持固定网络安全预检，禁止自定义探针、进程检查和故障注入', 403)
+    }
+  }
+
+  // Runs before a business permit exists, including during recovery. Keep the
+  // protected-interface snapshot, with no caller-supplied shell fragments,
+  // process or tool discovery, or task-derived resource overrides.
+  #networkPreflightCommand() {
+    return [
+      'echo PANGEA_PREFLIGHT_OK',
+      "printf '%s\\n' '---PANGEA_SNAP_BEGIN---'",
+      'printf \'SSH_CONN:%s\\n\' "${SSH_CONNECTION:-}"',
+      'ip -o route show default 2>/dev/null | (set -f; while read -r _r; do set -- $_r; while [ $# -gt 0 ]; do if [ "$1" = dev ] && [ $# -gt 1 ]; then printf \'DEF_DEV:%s\\n\' "$2"; break; fi; shift; done; done) 2>/dev/null || true',
+      'ip -o addr show 2>/dev/null | while read -r _idx _if _fam _cidr _rest; do [ -n "$_if" ] && [ -n "$_fam" ] && [ -n "$_cidr" ] && printf \'ADDR:%s %s %s\\n\' "$_if" "$_fam" "$_cidr"; done 2>/dev/null || true',
+      'ip -br link show 2>/dev/null | while read -r _lif _lst _lrest; do [ -n "$_lif" ] && [ -n "$_lst" ] && printf \'LINK:%s %s\\n\' "$_lif" "$_lst"; done 2>/dev/null || true',
+      "printf '%s\\n' '---PANGEA_SNAP_END---'",
+      ':',
+    ].join('; ')
+  }
+
+  #networkReceiptComplete(result) {
+    if (!result.success || result.stdout_truncated || result.stderr_truncated ||
+        result.timed_out || result.aborted || result.error || typeof result.stdout !== 'string') return false
+    const lines = result.stdout.split(/\r?\n/).map(line => line.trim())
+    const start = lines.indexOf('---PANGEA_SNAP_BEGIN---')
+    const end = lines.indexOf('---PANGEA_SNAP_END---')
+    // A loopback fixture may acknowledge only the handshake. Never accept a
+    // partial network snapshot as evidence for relaxing interface protection.
+    return lines.includes('PANGEA_PREFLIGHT_OK') && (start < 0 ? end < 0 : end > start)
+  }
+
   async runPreflight({ record, resolvedTopology, session, signal }) {
+    this.#checkPreflightOptions(record)
+
     const checks = []
     const warnings = []
     const commandIds = []
@@ -1620,7 +2007,7 @@ export class VerificationHarness {
     const sshEntries = Object.entries(resolvedTopology.nodes).filter(([, node]) => Boolean(node.ssh))
     const sshResults = await Promise.all(
       sshEntries.map(([nodeId, node]) => {
-        const stage0Cmd = buildStage0ProbeCommand({
+        const stage0Cmd = this.#dedicated ? this.#networkPreflightCommand() : buildStage0ProbeCommand({
           extraTools: node.ssh?.probe_tools || [],
           extraSearchDirs: node.ssh?.probe_dirs || [],
           customProbeCmd: record.custom_probe_cmd || '',
@@ -1638,7 +2025,8 @@ export class VerificationHarness {
     for (const { nodeId, res } of sshResults) {
       const node = resolvedTopology.nodes[nodeId]
       commandIds.push(res.command_id)
-      const ok = Boolean(res.success && /PANGEA_PREFLIGHT_OK/.test(res.stdout || ''))
+      const ok = this.#dedicated ? this.#networkReceiptComplete(res) :
+        Boolean(res.success && /PANGEA_PREFLIGHT_OK/.test(res.stdout || ''))
       const detail = ok ? 'SSH 连通正常' : (res.error || res.stderr || `exit ${res.exit_code}`)
       checks.push({ kind: 'ssh', target: nodeId, ok, command_id: res.command_id, detail })
       if (ok) {
@@ -1649,7 +2037,7 @@ export class VerificationHarness {
           dataIps: node.test_resources?.data_ips || [],
           dataNics: node.test_resources?.data_nics || [],
           portSlots: node.test_resources?.port_slots || [],
-          slotHintText: record.instructions || '',
+          slotHintText: this.#dedicated ? '' : record.instructions || '',
           strictIsolation: node.protected?.strict_isolation === true,
         })
         if (snap) {
@@ -1677,6 +2065,8 @@ export class VerificationHarness {
         baseline: null,
       }
     }
+
+    if (this.#dedicated) return { ok: true, checks, command_ids: commandIds, snapshots, baseline: null }
 
     const defaultController = Object.values(resolvedTopology.nodes).find(n => n.role === 'controller' && n.ssh)
     const fallbackSshNode = Object.values(resolvedTopology.nodes).find(n => n.role !== 'jump' && n.ssh)
@@ -1847,6 +2237,7 @@ export class VerificationHarness {
   }
 
   async runTask(input = {}) {
+    this.#checkPreflightOptions(input)
     const {
       dataRoot,
       cwd = process.cwd(),
@@ -1943,6 +2334,11 @@ export class VerificationHarness {
         session = await startGatewaySession({
           sessionId: verifyId,
           resolvedTopology,
+          exclusiveTargets: [...this.#exclusive],
+          recoveryKey: this.#recoveryKey,
+          requireObservedEffect: this.#requireObservedEffect,
+          ...this.#precision,
+          journalLockDir:path.join(this.taskRoot(dataRoot),'..','resource-locks'),
           transcriptPath: this.transcriptFile(dataRoot, verifyId),
           gatewayConfigPath,
           maxCalls: effectiveMaxCalls,
@@ -2049,7 +2445,7 @@ export class VerificationHarness {
           const cleanupReport = await session.runCleanups({ onlyPending: true })
           const bNode = record.preflight?.baseline?.target_node
           const bProc = record.preflight?.baseline?.process
-          if (record.preflight?.ok && bNode && bProc && resolvedTopology.nodes[bNode]?.ssh) {
+          if (!this.#dedicated && record.preflight?.ok && bNode && bProc && resolvedTopology.nodes[bNode]?.ssh) {
             try {
               const pidRes = await session.execInternalSsh(bNode, buildPidLookupCommand(bProc), {
                 timeoutMs: 15_000,
@@ -2073,6 +2469,13 @@ export class VerificationHarness {
           await session.close({ runCleanups: false })
           if (record.preflight?.ok) {
             record.cleanup = { ...cleanupReport, post_check: postCheck }
+            const issue=session.getWriteIssue()
+            if(issue || cleanupReport.status!=='ok' && record.registered_cleanups.some(item=>item.journal_id)){
+              record._terminal_status='failed'
+              record.error=record.error||issue||'资源状态待核实，恢复未完成'
+              record.draft_verdicts=[]
+              record.summary=''
+            }
           }
         }
         if (record._terminal_status) {

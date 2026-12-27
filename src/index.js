@@ -21,6 +21,9 @@ export {
   evaluateHttpSafety,
 } from './safety-policy.js'
 
+export { learnPrecision, compareOperation, writePrecision } from './precision.js'
+export { describeRehearsal, rehearseOperation } from './precision-rehearsal.js'
+export { resolveBindings, inspectOperation, runOperation, operationDigest, runGatewayOperation } from './precise-runtime.js'
 export { SshTransport } from './transport-ssh.js'
 export { HttpTransport } from './transport-http.js'
 
