@@ -1,3 +1,4 @@
+import { StringDecoder } from 'node:string_decoder'
 import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
@@ -14,8 +15,35 @@ function expandHome(value) {
 }
 
 function append(current, chunk) {
-  const next = current + chunk.toString('utf8')
+  const next = current + chunk
   return next.length > OUTPUT_LIMIT ? next.slice(next.length - OUTPUT_LIMIT) : next
+}
+
+// Archive bytes verbatim and decode across SSH packet boundaries for the
+// bounded text returned to callers. Ignore late data after timeout / close.
+function collect(stream, target, capture, afterOutput) {
+  const finish = []
+  let closed = false
+  for (const [field, source] of [['stdout', stream], ['stderr', stream.stderr]]) {
+    if (!source) continue
+    const decoder = new StringDecoder('utf8')
+    source.on('data', chunk => {
+      if (closed) return
+      capture?.(field, chunk, source)
+      const text = typeof chunk === 'string' ? chunk : decoder.write(chunk)
+      const before = target[field].length
+      target[field] = append(target[field], text)
+      if (field === 'stdout') afterOutput?.(before + text.length - target[field].length)
+    })
+    finish.push(() => { target[field] = append(target[field], decoder.end()) })
+  }
+  return () => {
+    if (closed) return
+    // ssh2 can close stdout while its separate stderr stream is backpressured.
+    if (stream.stderr?.isPaused?.()) while (stream.stderr.read() !== null) {}
+    closed = true
+    for (const end of finish) end()
+  }
 }
 
 function stripAnsi(value) {
@@ -148,7 +176,7 @@ export class SshTransport {
     return session
   }
 
-  async exec(nodeId, command, { timeoutMs = 60_000, signal = null } = {}) {
+  async exec(nodeId, command, { capture = null, timeoutMs = 60_000, signal = null } = {}) {
     if (signal?.aborted) {
       return { success: false, exit_code: null, timed_out: false, aborted: true, error: 'aborted', stdout: '', stderr: '', duration_ms: 0 }
     }
@@ -161,16 +189,18 @@ export class SshTransport {
     }
 
     return await new Promise(resolve => {
-      let stdout = ''
-      let stderr = ''
+      const output = { stdout: '', stderr: '' }
+      let finishOutput
       let settled = false
       let activeStream = null
+      let timer
       const finish = value => {
         if (settled) return
         settled = true
         clearTimeout(timer)
         if (onAbort) signal?.removeEventListener('abort', onAbort)
-        resolve({ ...value, stdout, stderr, duration_ms: Date.now() - started })
+        finishOutput?.()
+        resolve({ ...value, ...output, duration_ms: Date.now() - started })
       }
       const onAbort = signal ? () => {
         try { activeStream?.signal('TERM') } catch {}
@@ -181,7 +211,7 @@ export class SshTransport {
         if (signal.aborted) { onAbort(); return }
         signal.addEventListener('abort', onAbort, { once: true })
       }
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         try { activeStream?.signal('TERM') } catch {}
         try { activeStream?.close() } catch {}
         finish({ success: false, exit_code: null, timed_out: true, error: 'timeout' })
@@ -191,15 +221,14 @@ export class SshTransport {
         if (settled) { try { stream?.close() } catch {}; return }
         if (error) return finish({ success: false, exit_code: null, timed_out: false, error: error.message })
         activeStream = stream
-        stream.on('data', chunk => { stdout = append(stdout, chunk) })
-        stream.stderr.on('data', chunk => { stderr = append(stderr, chunk) })
+        finishOutput = collect(stream, output, capture)
         stream.once('close', code => finish({ success: code === 0, exit_code: code, timed_out: false }))
         stream.once('error', streamError => finish({ success: false, exit_code: null, timed_out: false, error: streamError.message }))
       })
     })
   }
 
-  async startBackground(nodeId, command, { ownerId = null } = {}) {
+  async startBackground(nodeId, command, { capture = null, ownerId = null } = {}) {
     const client = await this.openNodeClient(nodeId)
     const jobId = `job-${randomUUID().slice(0, 8)}`
     return await new Promise((resolve, reject) => {
@@ -227,9 +256,9 @@ export class SshTransport {
           ended_at: undefined,
           done,
         }
-        stream.on('data', chunk => { job.stdout = append(job.stdout, chunk) })
-        stream.stderr.on('data', chunk => { job.stderr = append(job.stderr, chunk) })
+        const finishOutput = collect(stream, job, capture)
         stream.once('close', code => {
+          finishOutput()
           job.running = false
           job.exit_code = code
           job.ended_at = new Date().toISOString()
@@ -237,6 +266,7 @@ export class SshTransport {
           complete()
         })
         stream.once('error', streamError => {
+          finishOutput()
           job.error = streamError.message
           job.running = false
           job.ended_at = new Date().toISOString()
@@ -291,7 +321,7 @@ export class SshTransport {
     return this.snapshotJob(job)
   }
 
-  async interactive(nodeId, exchanges, { signal = null } = {}) {
+  async interactive(nodeId, exchanges, { capture = null, signal = null } = {}) {
     if (signal?.aborted) {
       return { success: false, exit_code: null, aborted: true, error: 'aborted', stdout: '', stderr: '', duration_ms: 0 }
     }
@@ -304,7 +334,8 @@ export class SshTransport {
     }
 
     return await new Promise(resolve => {
-      let transcript = ''
+      const output = { stdout: '', stderr: '' }
+      let finishOutput
       let settled = false
       let pending
       let activeStream = null
@@ -314,7 +345,8 @@ export class SshTransport {
         if (pending?.timer) clearTimeout(pending.timer)
         if (onAbort) signal?.removeEventListener('abort', onAbort)
         try { pending?.reject(new Error('interactive session closed')) } catch {}
-        resolve({ ...value, stdout: transcript, stderr: '', duration_ms: Date.now() - started })
+        finishOutput?.()
+        resolve({ ...value, ...output, duration_ms: Date.now() - started })
       }
       const onAbort = signal ? () => {
         try { activeStream?.close() } catch {}
@@ -329,9 +361,9 @@ export class SshTransport {
         if (settled) { try { stream?.close() } catch {}; return }
         if (error) return finish({ success: false, exit_code: null, error: error.message })
         activeStream = stream
-        stream.on('data', chunk => {
-          transcript = append(transcript, chunk)
-          if (pending && pending.pattern.test(stripAnsi(transcript.slice(pending.offset)))) {
+        finishOutput = collect(stream, output, capture, discarded => {
+          if (pending) pending.offset = Math.max(0, pending.offset - discarded)
+          if (pending && pending.pattern.test(stripAnsi(output.stdout.slice(pending.offset)))) {
             clearTimeout(pending.timer)
             const resolvePending = pending.resolve
             pending = undefined
@@ -344,14 +376,14 @@ export class SshTransport {
         try {
           for (const exchange of exchanges || []) {
             const pattern = new RegExp(exchange.expect, 'm')
-            const offset = transcript.length
+            const offset = output.stdout.length
             const waitPromise = new Promise((resolveExchange, rejectExchange) => {
               const timer = setTimeout(() => {
                 pending = undefined
                 rejectExchange(new Error(`interactive expect timeout: ${exchange.expect}`))
               }, (exchange.timeout_seconds ?? 30) * 1000)
               pending = { pattern, offset, timer, resolve: resolveExchange, reject: rejectExchange }
-              if (pattern.test(stripAnsi(transcript.slice(offset)))) {
+              if (pattern.test(stripAnsi(output.stdout.slice(offset)))) {
                 clearTimeout(timer)
                 pending = undefined
                 resolveExchange()

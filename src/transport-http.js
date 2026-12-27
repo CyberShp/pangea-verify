@@ -36,6 +36,7 @@ export class HttpTransport {
     body = undefined,
     expected_statuses: expectedStatuses = null,
     timeoutMs = 30_000,
+    capture = null,
     signal = null,
   } = {}) {
     if (signal?.aborted) {
@@ -109,7 +110,11 @@ export class HttpTransport {
         res => {
           const chunks = []
           let total = 0
-          res.on('data', chunk => { total = appendChunk(chunks, total, chunk) })
+          res.on('data', chunk => {
+            if (settled) return
+            capture?.('body', chunk, res)
+            total = appendChunk(chunks, total, chunk)
+          })
           res.once('end', () => {
             const rawBody = Buffer.concat(chunks).toString('utf8')
             const contentType = String(res.headers['content-type'] || '')

@@ -1,3 +1,4 @@
+import { OutputArchive } from './output-archive.js'
 import { createServer } from 'node:http'
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
 import { appendFile, chmod, mkdir, readFile, readdir, rename, unlink, writeFile } from 'node:fs/promises'
@@ -833,7 +834,8 @@ export async function startGatewaySession({
     return structuredClone(node.protected)
   }
 
-  const appendTranscript = async entry => {
+  const output = new OutputArchive(transcriptPath)
+  const appendTranscript = async (entry, result, capture) => {
     seq += 1
     const commandId = `cmd-${String(seq).padStart(4, '0')}`
     validCommandIds.add(commandId)
@@ -844,8 +846,11 @@ export async function startGatewaySession({
       at: new Date().toISOString(),
       ...entry,
     }
-    const line = `${JSON.stringify(signed)}\n`
-    const writeOp = transcriptChain.then(() => appendFile(transcriptPath, line, 'utf8'))
+    const stored = output.save(signed, result, capture)
+    const writeOp = transcriptChain.then(async () => {
+      await stored
+      await appendFile(transcriptPath, `${JSON.stringify(signed)}\n`, 'utf8')
+    })
     transcriptChain = writeOp.catch(() => {})
     await writeOp
     return signed
@@ -874,7 +879,8 @@ export async function startGatewaySession({
         return signed
       }
     }
-    const res = await ssh.exec(node.id, command, { timeoutMs, signal: execSignal })
+    const capture = output.capture()
+    const res = await ssh.exec(node.id, command, { timeoutMs, signal: execSignal, capture })
     return await appendTranscript({
       phase: phaseLabel,
       gate_phase: safetyPhase,
@@ -889,7 +895,7 @@ export async function startGatewaySession({
       stdout: truncateOutput(res.stdout),
       stderr: truncateOutput(res.stderr),
       ...(res.error ? { error: res.error } : {}),
-    })
+    }, res, capture)
   }
 
   const execHttpInternal = async (target, reqSpec, { enforceSafety = true, safetyPhase = phase, phaseLabel = actorPhaseLabel, execSignal = signal } = {}) => {
@@ -916,7 +922,8 @@ export async function startGatewaySession({
         })
       }
     }
-    const res = await httpTransport.request(node.id, { ...reqSpec, method, path: reqPath, signal: execSignal })
+    const capture = output.capture()
+    const res = await httpTransport.request(node.id, { ...reqSpec, method, path: reqPath, signal: execSignal, capture })
     return await appendTranscript({
       phase: phaseLabel,
       gate_phase: safetyPhase,
@@ -930,9 +937,9 @@ export async function startGatewaySession({
       timed_out: Boolean(res.timed_out),
       duration_ms: res.duration_ms ?? 0,
       body: truncateOutput(res.body),
-      ...(res.json !== undefined ? { json: res.json } : {}),
+      ...(res.json !== undefined && res.body.length <= MAX_TRANSCRIPT_FIELD ? { json: res.json } : {}),
       ...(res.error ? { error: res.error } : {}),
-    })
+    }, res, capture)
   }
 
   const executeRegisteredCleanups = async ({ onlyPending = true, retryFailed = false } = {}) => {
@@ -1198,7 +1205,8 @@ export async function startGatewaySession({
           })
           return respond(403, signed)
         }
-        const job = await ssh.startBackground(node.id, cmd, { ownerId: sessionId })
+        const capture = output.capture()
+        const job = await ssh.startBackground(node.id, cmd, { ownerId: sessionId, capture })
         const signed = await appendTranscript({
           phase: actorPhaseLabel,
           gate_phase: phase,
@@ -1212,7 +1220,7 @@ export async function startGatewaySession({
           duration_ms: 0,
           stdout: truncateOutput(job.stdout),
           stderr: truncateOutput(job.stderr),
-        })
+        }, job, capture)
         return respond(200, { ...job, command_id: signed.command_id })
       }
 
@@ -1230,7 +1238,7 @@ export async function startGatewaySession({
           duration_ms: 0,
           stdout: truncateOutput(job.stdout),
           stderr: truncateOutput(job.stderr),
-        })
+        }, job)
         return respond(200, { ...job, command_id: signed.command_id })
       }
 
@@ -1248,7 +1256,7 @@ export async function startGatewaySession({
           duration_ms: 0,
           stdout: truncateOutput(job.stdout),
           stderr: truncateOutput(job.stderr),
-        })
+        }, job)
         return respond(200, { ...job, command_id: signed.command_id })
       }
 
@@ -1277,7 +1285,8 @@ export async function startGatewaySession({
             return respond(403, signed)
           }
         }
-        const resInteractive = await ssh.interactive(node.id, exchanges, { signal })
+        const capture = output.capture()
+        const resInteractive = await ssh.interactive(node.id, exchanges, { signal, capture })
         const signed = await appendTranscript({
           phase: actorPhaseLabel,
           gate_phase: phase,
@@ -1291,7 +1300,7 @@ export async function startGatewaySession({
           stdout: truncateOutput(resInteractive.stdout),
           stderr: truncateOutput(resInteractive.stderr),
           ...(resInteractive.error ? { error: resInteractive.error } : {}),
-        })
+        }, resInteractive, capture)
         return respond(200, { ...resInteractive, command_id: signed.command_id })
       }
 
@@ -1356,11 +1365,21 @@ export async function startGatewaySession({
     try { server.closeAllConnections?.() } catch {}
     await new Promise(resolve => server.close(() => resolve()))
     try { await ssh.disposeOwner(sessionId) } catch {}
+    for (const id of output.unreadJobs()) {
+      const job = await ssh.readBackground(id).catch(() => null)
+      if (job) await appendTranscript({
+        phase: 'cleanup', gate_phase: phase, target: job.target, kind: 'bg-read', job_id: id,
+        blocked: false, success: !job.error, exit_code: job.exit_code, duration_ms: 0,
+        stdout: truncateOutput(job.stdout), stderr: truncateOutput(job.stderr),
+      }, job).catch(() => {})
+    }
     let cleanupReport = null
     if (runCleanups && registeredCleanups.length > 0) {
       cleanupReport = await executeRegisteredCleanups({ onlyPending: true })
     }
     await ssh.closeAll()
+    await transcriptChain
+    await output.close()
     return cleanupReport
   }
   bumpIdleTimer()
