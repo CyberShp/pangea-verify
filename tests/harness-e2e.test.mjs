@@ -1,17 +1,19 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { generateKeyPairSync } from 'node:crypto'
-import { execFile } from 'node:child_process'
+import { generateKeyPairSync, randomUUID } from 'node:crypto'
+import { execFile, spawnSync } from 'node:child_process'
 import { createServer as createHttpServer } from 'node:http'
 import net from 'node:net'
-import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import ssh2 from 'ssh2'
 import {
+  SshTransport,
   TopologyStore,
   VerificationHarness,
   buildVerificationPrompt,
+  startGatewaySession,
 } from '../src/index.js'
 
 const { Server: SshServer } = ssh2
@@ -101,6 +103,73 @@ async function startMockSshNode({ password, allowTcpForward = false, onExec, onS
     },
   }
 }
+
+test('SSH exec rejects invalid runtime PATH entries before connecting', async () => {
+  for (const dir of ['', 'relative', '/tools/../bin', '/a:/b', '/a\nb', '/a;exit', '/a$(id)', ['/a']]) {
+    const ssh = new SshTransport({ nodes: { test: { ssh: { exec_path_append: dir } } } })
+    const result = await ssh.exec('test', 'echo fixture')
+    assert.equal(result.success, false)
+    assert.match(result.error, /exec_path_append/)
+  }
+})
+
+test('SSH exec appends the opt-in directory in every fresh shell, including reverse cleanup',
+  { skip: process.platform === 'win32' }, async () => {
+    const dir = await mkdtemp(path.join(tmpdir(), 'pv-tools-'))
+    const password = randomUUID()
+    let initialPath = '/usr/bin:/bin'
+    const server = await startMockSshNode({
+      password,
+      onExec(command) {
+        const { status, stdout, stderr } = spawnSync('/bin/sh', ['-c', command], {
+          env: { PATH: initialPath }, encoding: 'utf8', timeout: 3000,
+        })
+        return { code: status ?? 1, stdout, stderr }
+      },
+    })
+    let gateway
+    try {
+      await writeFile(path.join(dir, 'pv-fixture'), `#!/bin/sh
+printf '%s\\n' "$1"
+if [ "$1" = fail ]; then exit 7; fi
+`, { mode: 0o700 })
+      const ssh = { ip: '127.0.0.1', port: server.port, username: 'demo', auth_kind: 'password', password }
+      const transcriptPath = path.join(dir, 'transcript.jsonl')
+      gateway = await startGatewaySession({ transcriptPath, resolvedTopology: { nodes: {
+        plain: { id: 'plain', ssh },
+        custom: { id: 'custom', ssh: { ...ssh, exec_path_append: dir } },
+      } } })
+      const command = "pv-fixture 'inspect $PATH'"
+      assert.equal((await gateway.execInternalSsh('plain', command)).exit_code, 127)
+      const probe = await gateway.execInternalSsh('custom', 'printf %s "$PATH"', { phaseLabel: 'preflight' })
+      assert.equal(probe.stdout, '/usr/bin:/bin:' + dir)
+      const run = await gateway.execInternalSsh('custom', command)
+      assert.equal(run.command, command)
+      assert.equal(run.stdout, 'inspect $PATH\n')
+      const failed = await gateway.execInternalSsh('custom', 'pv-fixture fail')
+      assert.equal(failed.success, false)
+      assert.equal(failed.exit_code, 7)
+
+      initialPath = ''
+      assert.equal((await gateway.execInternalSsh('custom', 'printf %s "$PATH"')).stdout, dir)
+      const items = [1, 2, 3, 4].map(i => ({ target: 'custom', command: `pv-fixture 'restore ${i}'` }))
+      const registered = await fetch(gateway.gatewayUrl + '/register-cleanup', {
+        method: 'POST', headers: { Authorization: 'Bearer ' + gateway.token },
+        body: JSON.stringify({ items }),
+      })
+      assert.equal((await registered.json()).added, 4)
+      const cleanup = await gateway.close()
+      assert.equal(cleanup.status, 'ok')
+      const rows = (await readFile(transcriptPath, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+        .filter(row => row.phase === 'cleanup')
+      assert.deepEqual(rows.map(row => row.command), items.map(item => item.command).reverse())
+      assert.deepEqual(rows.map(row => row.stdout), [4, 3, 2, 1].map(i => `restore ${i}\n`))
+    } finally {
+      await gateway?.close()
+      await server.close()
+      await rm(dir, { recursive: true, force: true })
+    }
+  })
 
 test('VerificationHarness runs multi-node SSH (with jump_via tunnel) + controlled HTTP REST + phase lock + reverse cleanup', async () => {
   const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-e2e-'))

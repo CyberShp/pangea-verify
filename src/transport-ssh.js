@@ -14,6 +14,16 @@ function expandHome(value) {
   return value
 }
 
+// Each non-interactive SSH channel gets a fresh shell. Apply the host's
+// runtime-only search directory here, keeping the audited command intact.
+function withExecPath(command, dir) {
+  if (dir === undefined) return command
+  if (typeof dir !== 'string' || !/^\/[A-Za-z0-9_./-]+$/.test(dir) || path.posix.normalize(dir) !== dir) {
+    throw new Error('ssh.exec_path_append 必须是单个规范的绝对目录')
+  }
+  return `export PATH="\${PATH:+$PATH:}${dir}"\n${command}`
+}
+
 function append(current, chunk) {
   const next = current + chunk
   return next.length > OUTPUT_LIMIT ? next.slice(next.length - OUTPUT_LIMIT) : next
@@ -182,7 +192,9 @@ export class SshTransport {
     }
     const started = Date.now()
     let client
+    let remoteCommand
     try {
+      remoteCommand = withExecPath(command, this.getNode(nodeId).ssh.exec_path_append)
       client = await this.getSession(nodeId).getClient()
     } catch (error) {
       return { success: false, exit_code: null, timed_out: false, error: error.message, stdout: '', stderr: '', duration_ms: Date.now() - started }
@@ -217,7 +229,7 @@ export class SshTransport {
         finish({ success: false, exit_code: null, timed_out: true, error: 'timeout' })
       }, timeoutMs)
 
-      client.exec(command, (error, stream) => {
+      client.exec(remoteCommand, (error, stream) => {
         if (settled) { try { stream?.close() } catch {}; return }
         if (error) return finish({ success: false, exit_code: null, timed_out: false, error: error.message })
         activeStream = stream
