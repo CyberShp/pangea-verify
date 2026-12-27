@@ -1,0 +1,11 @@
+{
+  "deployment": "分布式",
+  "control": "controller",
+  "workers": [
+    "nodeA",
+    "nodeB"
+  ],
+  "pool": "group02",
+  "switch": "fabricB",
+  "uplink": "eth05"
+}
