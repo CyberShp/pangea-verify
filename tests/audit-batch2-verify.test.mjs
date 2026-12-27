@@ -176,3 +176,43 @@ test('#19 attesting and promoting v2 draft publishes v2 content instead of re-pu
   assert.equal(formal.execute[0].command, 'echo v2')
   await assert.rejects(() => stat(path.join(root, 'cards', 'drafts', 'card.check.health.json')), { code: 'ENOENT' })
 })
+
+test('worker shutdown rejects new calls before registration while preserving host recovery', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'pv-closed-intake-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const commands = []
+  const ssh = await startMockSshServer(command => {
+    commands.push(command)
+    return { code: 0, stdout: 'ok\n', stderr: '' }
+  })
+  t.after(() => ssh.close())
+  const topology = await normalizeTopology({
+    id: 'local-verify', name: 'mock', nodes: { host: {
+      role: 'host', ssh: { ip: '127.0.0.1', port: ssh.port, username: 'tester', auth_kind: 'password', password: 'secret' },
+      protected: { mgmt_ips: [], mgmt_nics: [], boot_disks: [] },
+      test_resources: { data_nics: [], data_ips: [], block_devices: [], processes: [], paths: ['/tmp'], allow_reboot: false },
+    } },
+  }, { keyDir: root })
+  let closing = false
+  const session = await startGatewaySession({
+    resolvedTopology: await resolveTopologySecrets(topology, { keyDir: root }),
+    transcriptPath: path.join(root, 'transcript.jsonl'),
+    isRequestIntakeClosed: () => closing,
+  })
+  t.after(() => session.close({ runCleanups: false }))
+  const post = (route, command, token = session.token) => fetch(session.gatewayUrl + route, {
+    method: 'POST', headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target: 'host', command, description: 'cleanup' }),
+  })
+  assert.equal((await post('/register-cleanup', 'echo restore')).status, 200)
+  closing = true
+  assert.equal((await post('/exec', 'echo late', 'wrong')).status, 401)
+  for (const route of ['/exec', '/register-cleanup', '/run-cleanups', '/bg-start', '/bg-stop', '/interactive', '/http', '/shutdown']) {
+    assert.equal((await post(route, 'echo late')).status, 409, route)
+  }
+  assert.equal(session.getCallsUsed(), 0)
+  assert.equal(session.getRegisteredCleanups().length, 1)
+  assert.deepEqual(commands, [])
+  assert.equal((await session.runCleanups({ onlyPending: true })).status, 'ok')
+  assert.deepEqual(commands, ['echo restore'])
+})
