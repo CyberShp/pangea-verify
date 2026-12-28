@@ -3,7 +3,7 @@ import {resolveProcessLayout,probeEvidence} from './precision-entry.js'
 import { proofGuide,blindGuide,preflightReview,validateExternal,rejectInnerBoundary,certifyExternal } from './precision-proof.js'
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
+import { access, constants, mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { compileFlow, modern } from './precision-flow.js'
@@ -75,9 +75,50 @@ function fromText(raw) {
   try { return JSON.parse(text) } catch { throw new Error('Return a complete valid JSON object only. Previous response was not valid JSON.') }
 }
 
+// Only a trusted host can supply a launcher. Return a session-local turn
+// handler so its environment cannot reach snapshot capture or be serialized.
+export async function preparePrecisionOpenCode(launcher) {
+  const env = launcher?.env || process.env
+  let launch = launcher?.launch
+  if (!launch) {
+    const command = env.PANGEA_PRECISION_OPENCODE?.trim() || 'opencode'
+    const names = process.platform === 'win32' && !path.extname(command) ? [command+'.exe',command+'.com'] : [command]
+    const paths = path.isAbsolute(command) ? [''] : (env.PATH || '').split(path.delimiter).filter(path.isAbsolute)
+    for (const dir of paths) {
+      for (const name of names) {
+        const file = path.resolve(dir,name)
+        try {
+          if (!(await stat(file)).isFile()) continue
+          await access(file,constants.X_OK)
+          if (process.platform === 'win32' && !/\.(exe|com)$/i.test(file)) continue
+          launch = args => ({program:file,args})
+          break
+        } catch { /* Try the next absolute PATH entry. */ }
+      }
+      if (launch) break
+    }
+    need(launch,'未找到可用的 OpenCode，请检查本机安装和 PATH')
+  }
+  try {
+    launch(['run','--pure','--format','json','--dir',tmpdir(),...(env.PANGEA_PRECISION_MODEL ? ['--model',env.PANGEA_PRECISION_MODEL] : [])])
+    if (!object(JSON.parse(env.OPENCODE_CONFIG_CONTENT || '{}'))) throw Error()
+    for (const key of ['OPENCODE_CONFIG','OPENCODE_CONFIG_DIR']) {
+      if (!env[key]) continue
+      const file = env[key]
+      if (!path.isAbsolute(file)) throw Error()
+      const info = await stat(file)
+      if (key === 'OPENCODE_CONFIG' ? !info.isFile() : !info.isDirectory()) throw Error()
+      await access(file,constants.R_OK)
+    }
+  } catch {
+    throw Error('OpenCode 启动参数或配置不可用，请检查命令、模型和配置文件路径')
+  }
+  return input => openCode(input,{env,launch})
+}
+
 // Command and provider are host settings. No shell, arbitrary CLI args,
 // project-side plugins, or arbitrary output files from the agent.
-async function openCode({folder,model,session,prompt,signal,progress,onSource}) {
+async function openCode({folder,model,session,prompt,signal,progress,onSource},launcher) {
   // A real session cannot certify an arbitrary internal helper. Avoid offering
   // the reference-only grammar as an executable choice in either session.
   prompt=prompt.replace(CAPTURE_SPEC, CAPTURE_SPEC.split('\n').filter(line=>
@@ -85,12 +126,13 @@ async function openCode({folder,model,session,prompt,signal,progress,onSource}) 
   const args=['run','--pure','--format','json','--dir',folder]
   if (model) args.push('--model',model)
   if (session) args.push('--session',session)
-  const config = JSON.parse(process.env.OPENCODE_CONFIG_CONTENT || '{}')
+  const base = launcher?.env || process.env
+  const config = JSON.parse(base.OPENCODE_CONFIG_CONTENT || '{}')
   config.share='disabled'
   config.lsp=false
   config.formatter=false
   config.permission={'*':'deny',read:'allow',glob:'allow',grep:'allow',external_directory:'deny',bash:'deny',edit:'deny'}
-  const env={...process.env,PWD:folder,INIT_CWD:folder,OPENCODE_DISABLE_AUTOUPDATE:'true',OPENCODE_DISABLE_PROJECT_CONFIG:'true',
+  const env={...base,PWD:folder,INIT_CWD:folder,OPENCODE_DISABLE_AUTOUPDATE:'true',OPENCODE_DISABLE_PROJECT_CONFIG:'true',
     OPENCODE_DISABLE_EXTERNAL_SKILLS:'true',OPENCODE_DISABLE_CLAUDE_CODE:'true',OPENCODE_DISABLE_LSP_DOWNLOAD:'true',
     OPENCODE_DISABLE_FFF:'true',OPENCODE_EXPERIMENTAL_DISABLE_FILEWATCHER:'true',npm_config_offline:'true',npm_config_audit:'false',
     OPENCODE_CONFIG_CONTENT:JSON.stringify(config)}
@@ -118,8 +160,9 @@ async function openCode({folder,model,session,prompt,signal,progress,onSource}) 
     progress?.(tool+' '+tools.at(-1).file)
   }
   await new Promise((resolve,reject)=>{
-    const child=execFile(process.env.PANGEA_PRECISION_OPENCODE||'opencode',args,
-      {env,cwd:folder,timeout:540000,killSignal:'SIGKILL',signal,windowsHide:true,maxBuffer:16*1024*1024},error=>{
+    const command = launcher ? launcher.launch(args) : {program:process.env.PANGEA_PRECISION_OPENCODE||'opencode',args}
+    const child=execFile(command.program,command.args,
+      {env,windowsVerbatimArguments:command.windowsVerbatimArguments===true,cwd:folder,timeout:540000,killSignal:'SIGKILL',signal,windowsHide:true,maxBuffer:16*1024*1024},error=>{
         if (buffer) event(buffer)
         if (error || failure) reject(new Error(failure||'OpenCode 未完成 '+(error?.code||error?.signal||'')))
         else resolve()

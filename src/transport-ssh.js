@@ -68,7 +68,11 @@ function buildAuthConfig(sshEndpoint) {
   if (sshEndpoint.auth_kind === 'password') {
     config.password = sshEndpoint.password ?? ''
   } else if (sshEndpoint.auth_kind === 'key') {
-    config.privateKey = readFileSync(expandHome(sshEndpoint.key_path))
+    try {
+      config.privateKey = readFileSync(expandHome(sshEndpoint.key_path))
+    } catch {
+      throw Object.assign(new Error('无法读取本机 SSH 私钥，请检查路径和文件权限'), { code: 'LOCAL_SSH_KEY_UNREADABLE' })
+    }
     if (sshEndpoint.passphrase) config.passphrase = sshEndpoint.passphrase
   } else if (sshEndpoint.auth_kind === 'agent') {
     config.agent = sshEndpoint.agent_path || process.env.SSH_AUTH_SOCK

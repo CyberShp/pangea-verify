@@ -21,6 +21,7 @@ export {
   evaluateHttpSafety,
 } from './safety-policy.js'
 
+export { preparePrecisionOpenCode } from './precision-agent.js'
 export { learnPrecision, compareOperation, writePrecision } from './precision.js'
 export { describeRehearsal, rehearseOperation } from './precision-rehearsal.js'
 export { resolveBindings, inspectOperation, runOperation, operationDigest, runGatewayOperation } from './precise-runtime.js'

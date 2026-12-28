@@ -95,7 +95,8 @@ const IFCONFIG_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ifconfig\s+([A-Za-z0-9.
 const IFDOWN_UP_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?(?:ifdown|ifup)\s+([A-Za-z0-9._:@-]+)\b/gi
 const IP_ADDR_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ip\s+(?:-[0-9a-zA-Z]+\s+)*(?:addr|address|a)\s+(?:add|del|change|replace|flush)\b[^\n;&|]*\bdev\s+([A-Za-z0-9._:@-]+)\b/gi
 const NMCLI_DEV_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?nmcli\s+(?:dev|device)\s+(?:disconnect|down|delete|modify)\s+([A-Za-z0-9._:@-]+)\b/gi
-const ETHTOOL_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?ethtool\s+(?:-r|--reset|-s|-L|-G|-K)\s+([A-Za-z0-9._:@-]+)\b/g
+// Keep in sync with Companion. -S reads statistics, -s changes settings.
+const ETHTOOL_MUTATE_RE = /(?:^|[;&|(\n])\s*(?:sudo\s+)?ethtool\s+(?:-[rsRLGK]|--reset|--change|--negotiate|--set-channels|--set-ring|--features|--offload)\s+([A-Za-z0-9._:@-]+)\b/g
 const TC_MUTATE_RE = /(?:^|[;&|(\n]\s*)(?:sudo\s+)?tc\s+(?:qdisc|class|filter)\s+(?:add|change|replace|del)\b[^\n;&|]*\bdev\s+([A-Za-z0-9._:@-]+)\b/gi
 
 const MGMT_IP_TRAFFIC_OR_FAULT_RE = /(?:^|\s|\()(?:sudo\s+)?(?:nvme\s+(?:connect|connect-all|discover)\b|iscsiadm\b[^\n;&|]*(?:\bdiscovery\b|\s-[lLuU]\b|--login\b|--logout\b)|(?:iperf3?|netperf|hping3|sockperf|qperf)\b|ping6?\b[^\n;&|]*(?:\s-[A-Za-z]*f\b|\s-i\s*0(?:\.0+)?\b)|(?:iptables|ip6tables|nft)\b[^\n;&|]*\b(?:DROP|REJECT|drop|reject)\b)/i
