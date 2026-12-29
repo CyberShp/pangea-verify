@@ -86,16 +86,19 @@ function connectClient(config) {
   return new Promise((resolve, reject) => {
     const client = new Client()
     const fail = error => {
-      client.removeAllListeners()
+      client.removeListener('ready', ready)
       try { client.end() } catch {}
       reject(error)
     }
-    client.once('ready', () => {
+    const ready = () => {
       client.removeListener('error', fail)
-      client.on('error', () => {})
       resolve(client)
-    })
+    }
+    client.once('ready', ready)
     client.once('error', fail)
+    // ssh2 can emit a second error on close after a pre-banner socket reset.
+    // Keep this client guarded through end()/close; only fail handles the first error.
+    client.on('error', () => {})
     client.connect(config)
   })
 }

@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
 import { execFile, spawnSync } from 'node:child_process'
+import { once } from 'node:events'
 import { createServer as createHttpServer } from 'node:http'
 import net from 'node:net'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
@@ -103,6 +104,33 @@ async function startMockSshNode({ password, allowTcpForward = false, onExec, onS
     },
   }
 }
+
+test('SSH pre-banner reset preserves the socket error and permits retry after close', { timeout: 5000 }, async t => {
+  let attempts = 0
+  const server = net.createServer(socket => {
+    // Wait for the client identification so TCP is connected, but send no SSH header.
+    socket.once('data', () => {
+      if (++attempts === 1) socket.resetAndDestroy()
+      else socket.end()
+    })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const ssh = new SshTransport({ nodes: { test: { ssh: {
+    ip: '127.0.0.1', port: server.address().port, username: 'demo', auth_kind: 'password',
+  } } } })
+  t.after(async () => {
+    await ssh.closeAll()
+    await new Promise(resolve => server.close(resolve))
+  })
+  const first = await ssh.exec('test', 'echo fixture')
+  assert.equal(first.success, false)
+  assert.match(first.error, /ECONNRESET/)
+  const retry = await ssh.exec('test', 'echo fixture')
+  assert.equal(retry.success, false)
+  assert.match(retry.error, /Connection lost before handshake/)
+  assert.equal(attempts, 2)
+})
 
 test('SSH exec rejects invalid runtime PATH entries before connecting', async () => {
   for (const dir of ['', 'relative', '/tools/../bin', '/a:/b', '/a\nb', '/a;exit', '/a$(id)', ['/a']]) {
