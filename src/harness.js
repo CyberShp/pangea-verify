@@ -735,6 +735,7 @@ export async function startGatewaySession({
   isRequestIntakeClosed = null,
   isDuplicateObservation = null,
   beforeWorkerRequest = null,
+  onWorkerOperation = null,
   idleTimeoutMs = 0,
   onShutdown = null,
   exclusiveTargets = [],
@@ -854,7 +855,7 @@ export async function startGatewaySession({
     return structuredClone(node.protected)
   }
 
-  const output = new OutputArchive(transcriptPath)
+  const output = new OutputArchive(transcriptPath, onWorkerOperation)
   let postFailureRows
   const writeTranscript = async (rows, stored) => {
     const writeOp = transcriptChain.then(async () => {
@@ -887,13 +888,13 @@ export async function startGatewaySession({
     return signed
   }
 
-  const execSshInternal = async (target, command, { timeoutMs = 60_000, enforceSafety = true, safetyPhase = phase, phaseLabel = actorPhaseLabel, execSignal = signal, recoveryAck, refusal, sourceCleanup = false } = {}) => {
+  const execSshInternal = async (target, command, { timeoutMs = 60_000, enforceSafety = true, safetyPhase = phase, phaseLabel = actorPhaseLabel, execSignal = signal, recoveryAck, refusal, sourceCleanup = false, operation } = {}) => {
     const node = requireNode(target)
     if (enforceSafety) {
       const check = evaluateCommandSafety(command, { phase: safetyPhase, node, topology: runtimeTopology })
       if (check.blocked) {
         const signed = await appendTranscript({
-          phase: phaseLabel,
+          ...operation?.metadata, phase: phaseLabel,
           ...(sourceCleanup ? { source_phase:'cleanup' } : {}),
           gate_phase: safetyPhase,
           target: node.id,
@@ -920,14 +921,15 @@ export async function startGatewaySession({
         // A refusal before transport is terminal evidence of non-dispatch.
         // In particular, a refused cleanup is safe to re-evaluate on takeover.
         return appendTranscript({
-          phase:phaseLabel,gate_phase:safetyPhase,target:node.id,kind:'exec',command,
+          ...operation?.metadata, phase:phaseLabel,gate_phase:safetyPhase,target:node.id,kind:'exec',command,
           blocked:true,code:'PERMIT_REFUSED',success:false,exit_code:null,duration_ms:0,
           stdout:'',stderr:'',error:'执行许可已过期、已撤回或未覆盖当前指令',
         })
       }
     }
-    const capture = output.capture()
-    const res = await ssh.exec(node.id, command, { timeoutMs, signal: execSignal, capture })
+    const { capture, result: res } = await output.execute(operation,
+      { phase: phaseLabel, gate_phase: safetyPhase, target: node.id, kind: 'exec', command },
+      capture => ssh.exec(node.id, command, { timeoutMs, signal: execSignal, capture }), appendTranscript)
     // Withdraw only this in-flight registration, while pendingWrite still
     // excludes concurrent sends and recovery. Even a later transcript failure
     // must not cause teardown of an already existing resource.
@@ -938,7 +940,7 @@ export async function startGatewaySession({
     const verifyAck = recoveryAck && recoveryAck.mode !== 'ignore'
     const truncated = typeof res.stdout === 'string' && res.stdout.length > MAX_TRANSCRIPT_FIELD
     return await appendTranscript({
-      phase: phaseLabel,
+      ...operation?.metadata, phase: phaseLabel,
       ...(sourceCleanup ? { source_phase:'cleanup' } : {}),
       gate_phase: safetyPhase,
       target: node.id,
@@ -959,7 +961,7 @@ export async function startGatewaySession({
     }, res, capture)
   }
 
-  const execHttpInternal = async (target, reqSpec, { enforceSafety = true, safetyPhase = phase, phaseLabel = actorPhaseLabel, execSignal = signal } = {}) => {
+  const execHttpInternal = async (target, reqSpec, { enforceSafety = true, safetyPhase = phase, phaseLabel = actorPhaseLabel, execSignal = signal, operation } = {}) => {
     const node = requireNode(target)
     const method = String(reqSpec.method || 'GET').trim().toUpperCase()
     const reqPath = String(reqSpec.path || '/').trim()
@@ -967,7 +969,7 @@ export async function startGatewaySession({
       const check = evaluateHttpSafety({ method, path: reqPath }, { phase: safetyPhase, node })
       if (check.blocked) {
         return await appendTranscript({
-          phase: phaseLabel,
+          ...operation?.metadata, phase: phaseLabel,
           gate_phase: safetyPhase,
           target: node.id,
           kind: 'http',
@@ -984,10 +986,11 @@ export async function startGatewaySession({
       }
     }
     if(safetyPhase==='armed'&&!exclusive.has(node.id))await journal.legacy(node.id)
-    const capture = output.capture()
-    const res = await httpTransport.request(node.id, { ...reqSpec, method, path: reqPath, signal: execSignal, capture })
+    const { capture, result: res } = await output.execute(operation,
+      { phase: phaseLabel, gate_phase: safetyPhase, target: node.id, kind: 'http', method, path: reqPath },
+      capture => httpTransport.request(node.id, { ...reqSpec, method, path: reqPath, signal: execSignal, capture }), appendTranscript)
     return await appendTranscript({
-      phase: phaseLabel,
+      ...operation?.metadata, phase: phaseLabel,
       gate_phase: safetyPhase,
       target: node.id,
       kind: 'http',
@@ -1170,7 +1173,21 @@ export async function startGatewaySession({
         return respond(409, { error: '已有首读回执，请复用。新时点须指定对应的用例和步骤' })
       }
       if (isRequestIntakeClosed?.()) return respond(409, { error: '核验执行会话正在释放' })
-      return await dispatch(route,body,respond)
+      if (!onWorkerOperation || !['/exec', '/interactive', '/bg-start', '/bg-read', '/bg-stop', '/http'].includes(route)) {
+        return await dispatch(route, body, respond)
+      }
+      // The host picks the display context from its pinned cases. Never spread
+      // worker-supplied properties into signed rows or use them for admission.
+      const operation = onWorkerOperation(route, body)
+      let response
+      try {
+        return await dispatch(route, body, (code, payload) => {
+          response = payload
+          return respond(code, payload)
+        }, false, operation)
+      } finally {
+        operation?.finish(response)
+      }
     } catch (error) {
       return respond(error.statusCode ?? 400, {
         error: error instanceof Error ? error.message : String(error),
@@ -1180,7 +1197,7 @@ export async function startGatewaySession({
   })
 
   // Internal execution never exposes the raw command gateway to a worker.
-  async function dispatch(route,body,respond,internal=false) {
+  async function dispatch(route,body,respond,internal=false,operation=null) {
       if (route === '/status') {
         return respond(200, {
           ok: true,
@@ -1455,7 +1472,7 @@ export async function startGatewaySession({
       if (route === '/exec') {
         const clampedTimeout = Math.min(Math.max(Number(body.timeout_ms) || 60_000, 1000), 180_000)
         const signed = await execSshInternal(body.target, String(body.command || ''), {
-          sourceCleanup: internal && access.mode==='loopback' && body.source_phase==='cleanup',
+          operation, sourceCleanup: internal && access.mode==='loopback' && body.source_phase==='cleanup',
           timeoutMs: clampedTimeout, safetyPhase: protectedTarget || body.effect==='query' ? 'probe_readonly' :
             access.mode==='loopback' ? 'armed' : phase,
         })
@@ -1468,7 +1485,7 @@ export async function startGatewaySession({
         const check = evaluateCommandSafety(cmd, { phase, node, topology: runtimeTopology })
         if (check.blocked) {
           const signed = await appendTranscript({
-            phase: actorPhaseLabel,
+            ...operation?.metadata, phase: actorPhaseLabel,
             gate_phase: phase,
             target: node.id,
             kind: 'bg-start',
@@ -1485,17 +1502,19 @@ export async function startGatewaySession({
           return respond(403, signed)
         }
         if(phase==='armed')await journal.legacy(node.id)
-        const capture = output.capture()
-        const job = await ssh.startBackground(node.id, cmd, { ownerId: sessionId, capture })
+        const { capture, result: job } = await output.execute(operation,
+          { phase: actorPhaseLabel, gate_phase: phase, target: node.id, kind: 'bg-start', command: cmd },
+          capture => ssh.startBackground(node.id, cmd, { ownerId: sessionId, capture }), appendTranscript)
         const signed = await appendTranscript({
-          phase: actorPhaseLabel,
+          ...operation?.metadata, phase: actorPhaseLabel,
           gate_phase: phase,
           target: node.id,
           kind: 'bg-start',
           command: cmd,
           job_id: job.job_id,
           blocked: false,
-          success: true,
+          success: !job.error,
+          ...(job.error ? { error: job.error } : {}),
           exit_code: job.exit_code,
           duration_ms: 0,
           stdout: truncateOutput(job.stdout),
@@ -1507,13 +1526,14 @@ export async function startGatewaySession({
       if (route === '/bg-read') {
         const job = await ssh.readBackground(String(body.job_id || ''), Number(body.wait_ms) || 0)
         const signed = await appendTranscript({
-          phase: actorPhaseLabel,
+          ...operation?.metadata, phase: actorPhaseLabel,
           gate_phase: phase,
           target: job.target,
           kind: 'bg-read',
           job_id: job.job_id,
           blocked: false,
           success: !job.error,
+          ...(job.error ? { error: job.error } : {}),
           exit_code: job.exit_code,
           duration_ms: 0,
           stdout: truncateOutput(job.stdout),
@@ -1525,13 +1545,14 @@ export async function startGatewaySession({
       if (route === '/bg-stop') {
         const job = await ssh.stopBackground(String(body.job_id || ''))
         const signed = await appendTranscript({
-          phase: actorPhaseLabel,
+          ...operation?.metadata, phase: actorPhaseLabel,
           gate_phase: phase,
           target: job.target,
           kind: 'bg-stop',
           job_id: job.job_id,
           blocked: false,
-          success: true,
+          success: !job.error,
+          ...(job.error ? { error: job.error } : {}),
           exit_code: job.exit_code,
           duration_ms: 0,
           stdout: truncateOutput(job.stdout),
@@ -1548,7 +1569,7 @@ export async function startGatewaySession({
           const check = evaluateCommandSafety(ex.send, { phase, node, topology: runtimeTopology })
           if (check.blocked) {
             const signed = await appendTranscript({
-              phase: actorPhaseLabel,
+              ...operation?.metadata, phase: actorPhaseLabel,
               gate_phase: phase,
               target: node.id,
               kind: 'interactive',
@@ -1566,10 +1587,11 @@ export async function startGatewaySession({
           }
         }
         if(phase==='armed')await journal.legacy(node.id)
-        const capture = output.capture()
-        const resInteractive = await ssh.interactive(node.id, exchanges, { signal, capture })
+        const { capture, result: resInteractive } = await output.execute(operation,
+          { phase: actorPhaseLabel, gate_phase: phase, target: node.id, kind: 'interactive' },
+          capture => ssh.interactive(node.id, exchanges, { signal, capture }), appendTranscript)
         const signed = await appendTranscript({
-          phase: actorPhaseLabel,
+          ...operation?.metadata, phase: actorPhaseLabel,
           gate_phase: phase,
           target: node.id,
           kind: 'interactive',
@@ -1596,7 +1618,7 @@ export async function startGatewaySession({
           body: body.body,
           expected_statuses: body.expected_statuses,
           timeoutMs: clampedTimeout,
-        })
+        }, { operation })
         return respond(signed.blocked ? 403 : 200, signed)
       }
 
@@ -1677,6 +1699,7 @@ export async function startGatewaySession({
     gatewayConfigPath,
     validCommandIds,
     supportsObservationGuard: true,
+    supportsWorkerActivity: true,
     getPhase: () => phase,
     getCallsUsed: () => callsUsed,
     getRegisteredCleanups: () => [...registeredCleanups],

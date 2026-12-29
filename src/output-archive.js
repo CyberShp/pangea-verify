@@ -93,16 +93,44 @@ export class OutputArchive {
   jobs = new Map()
   active = new Set()
 
-  constructor(transcriptPath) {
+  constructor(transcriptPath, observe) {
     this.dir = path.join(path.dirname(transcriptPath), 'output')
+    this.observe = observe
   }
 
-  capture() {
+  // Internal probes and recovery don't go through the worker's HTTP route.
+  // Bind their live preview to the exact command being sent, never to a
+  // guessed device or a previous operation. A thrown transport error can
+  // still have emitted output before the channel closed.
+  async execute(operation, entry, send, append) {
+    const host = !operation && ['preflight', 'cleanup', 'post_check'].includes(entry.phase)
+      ? this.observe?.('/' + entry.kind, entry, entry.phase) : null
+    const observer = operation || host
+    const capture = this.capture(observer?.onData)
+    try {
+      return { capture, result: await send(capture) }
+    } catch (error) {
+      if (observer) {
+        const { stdout = '', stderr = '', body = '' } = observer.preview?.() || {}
+        const fields = entry.kind === 'http' ? { body } : { stdout, stderr }
+        await append({ ...observer.metadata, ...entry, ...fields, blocked: false,
+          success: false, exit_code: null, error: error?.message || String(error) }, {}, capture)
+      }
+      throw error
+    } finally {
+      host?.finish()
+    }
+  }
+
+  capture(onData) {
     const capture = (field, chunk, source) => {
       if (!this.active.has(capture)) return
       capture.unread = true
       const spool = capture.streams[field] ??= new Spool(this.dir)
       spool.append(chunk, source)
+      // The UI is an observer, never a consumer of the SSH channel. A broken
+      // preview must not interrupt capture, backpressure or receipt delivery.
+      try { onData?.(field, chunk) } catch {}
     }
     capture.streams = {}
     this.active.add(capture)
