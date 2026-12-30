@@ -1,8 +1,7 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises'
 import path from 'node:path'
-import { KnowledgePack } from '../src/knowledge.js'
-import { indexPythonAutomation, saveCodeMap, scanSourceCli } from '../src/code-index.js'
+import { indexPythonAutomation, scanSourceCli } from '../src/code-index.js'
 import { TopologyStore, adaptTopologyFile, normalizeTopology } from '../src/topology.js'
 
 function parseArgs(argv) {
@@ -19,6 +18,12 @@ function parseArgs(argv) {
       flags[key] = next
       i += 1
     }
+  }
+  const options = command === 'mcp' ? ['store', 'data-root']
+    : command === 'index-cli' ? ['root', 'max-files'] : null
+  if (options) {
+    const unknown = Object.keys(flags).find(key => !options.includes(key))
+    if (unknown) throw new Error(`unexpected argument for ${command}: --${unknown}`)
   }
   return { command, flags }
 }
@@ -68,7 +73,7 @@ async function readJsonFlag(flags, fileKey, inlineKey) {
 async function main() {
   const { command, flags } = parseArgs(process.argv.slice(2))
   if (!command) {
-    throw new Error('usage: pangea-verify <learn-precision|run-precision|rehearse-precision|status|exec|bg-start|bg-read|bg-stop|interactive|http|register-cleanup|run-cleanups|kp-catalog|kp-card|kp-draft|kp-promote|kp-attest|kp-feedback> ...')
+    throw new Error('usage: pangea-verify <learn-precision|run-precision|rehearse-precision|status|exec|bg-start|bg-read|bg-stop|interactive|http|register-cleanup|run-cleanups|topo-list|topo-save|topo-adapt|session-start|session-close|index-py|index-cli|mcp> ...')
   }
 
   const cfg = flags.config
@@ -148,73 +153,6 @@ async function main() {
     }
   } else if (command === 'run-cleanups') {
     result = await callGateway('/run-cleanups', {}, cfg)
-  } else if (command.startsWith('kp-')) {
-    const pack = new KnowledgePack(flags.pack)
-    if (command === 'kp-catalog') {
-      result = await pack.queryCatalog({
-        domain: flags.domain || '',
-        sourceModule: flags.module || '',
-        role: flags.role || '',
-        keyword: flags.q || '',
-        includeDrafts: flags['include-drafts'] === 'true',
-      })
-    } else if (command === 'kp-refs') {
-      const keywords = flags.q ? [flags.q] : []
-      const topologyTags = String(flags.tags || '').split(',').map(s => s.trim()).filter(Boolean)
-      result = await pack.queryCommandReferences({
-        keywords,
-        topologyTags,
-        limit: flags.limit ? Number(flags.limit) : 40,
-      })
-    } else if (command === 'kp-card') {
-      result = await pack.getCard(flags.id, { allowDraft: flags['allow-draft'] === 'true' })
-      if (!result) throw new Error(`未找到能力卡：${flags.id}`)
-    } else if (command === 'kp-draft') {
-      const card = await readJsonFlag(flags, 'card-file', 'card')
-      const topology = await readJsonFlag(flags, 'topo-file', 'topo')
-      result = await pack.saveDraft(card, { topology })
-    } else if (command === 'kp-promote') {
-      const topology = await readJsonFlag(flags, 'topo-file', 'topo')
-      const commandIds = String(flags['command-ids'] || '').split(',').map(s => s.trim()).filter(Boolean)
-      result = await pack.promoteCard({
-        cardId: flags.id,
-        transcriptPath: flags.transcript,
-        commandIds,
-        firmwareHint: flags.firmware || '',
-        topology,
-      })
-    } else if (command === 'kp-attest') {
-      const topology = await readJsonFlag(flags, 'topo-file', 'topo')
-      result = await pack.attestCard({
-        cardId: flags.id,
-        attestedBy: flags.by,
-        reason: flags.reason,
-        firmwareHint: flags.firmware || '',
-        topology,
-      })
-    } else if (command === 'kp-feedback') {
-      result = await pack.recordFeedback({
-        cardId: flags.id,
-        sessionId: flags.session || '',
-        commandId: flags['command-id'] || '',
-        errorSummary: flags.summary,
-        firmwareHint: flags.firmware || '',
-      })
-    } else if (command === 'kp-save-adapter') {
-      const code = flags['code-file']
-        ? await readFile(flags['code-file'], 'utf8')
-        : String(flags.code || '')
-      result = await pack.saveTopoAdapter({ id: flags.id, code })
-    } else if (command === 'kp-save-manual') {
-      const manual = await readJsonFlag(flags, 'manual-file', 'manual')
-      result = await pack.saveManual(manual)
-    } else if (command === 'kp-manuals') {
-      result = { manuals: await pack.readManuals() }
-    } else if (command === 'kp-lint') {
-      result = await pack.lint()
-    } else {
-      throw new Error(`unknown knowledge command: ${command}`)
-    }
   } else if (command === 'topo-list') {
     const store = new TopologyStore(flags.store)
     result = { topologies: await store.list() }
@@ -265,19 +203,13 @@ async function main() {
       maxFiles: flags['max-files'] ? Number(flags['max-files']) : 200,
     })
   } else if (command === 'index-cli') {
-    const scanned = await scanSourceCli(flags.root, {
+    result = await scanSourceCli(flags.root, {
       maxFiles: flags['max-files'] ? Number(flags['max-files']) : 500,
     })
-    let savedPath = ''
-    if (flags.pack && flags.name) {
-      savedPath = await saveCodeMap(flags.pack, flags.name, scanned)
-    }
-    result = { ...scanned, ...(savedPath ? { saved_path: savedPath } : {}) }
   } else if (command === 'mcp') {
-    const { TrainerMcpServer, serveMcpStdio } = await import('../src/mcp-server.js')
-    const server = new TrainerMcpServer({
+    const { VerificationMcpServer, serveMcpStdio } = await import('../src/mcp-server.js')
+    const server = new VerificationMcpServer({
       storePath: flags.store,
-      packDir: flags.pack,
       dataRoot: flags['data-root'] || process.cwd(),
     })
     serveMcpStdio(server)

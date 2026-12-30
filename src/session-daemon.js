@@ -46,7 +46,7 @@ export async function startDetachedGatewaySession({
   if (!topo) throw new Error(`未找到拓扑：${topologyId}`)
 
   const sessionId = `cli-${new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}-${randomUUID().slice(0, 6)}`
-  const sessionDir = path.join(path.resolve(dataRoot), 'trainer-sessions', sessionId)
+  const sessionDir = path.join(path.resolve(dataRoot), 'gateway-sessions', sessionId)
   await mkdir(sessionDir, { recursive: true })
   const configPath = path.join(sessionDir, '.gateway.json')
   const transcriptPath = path.join(sessionDir, 'transcript.jsonl')
@@ -113,7 +113,7 @@ export async function runGatewayDaemon({
     gatewayConfigPath: configPath,
     maxCalls: Number(maxCalls) > 0 ? Number(maxCalls) : 80,
     initialPhase: 'probe_readonly',
-    actorPhaseLabel: 'trainer',
+    actorPhaseLabel: 'cli',
     idleTimeoutMs: Number(idleTimeoutMs) > 0 ? Number(idleTimeoutMs) : DEFAULT_IDLE_TIMEOUT_MS,
     onShutdown: finishProcess,
   })

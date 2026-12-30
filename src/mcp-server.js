@@ -3,8 +3,7 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { TopologyStore, adaptTopologyFile, normalizeTopology } from './topology.js'
 import { startGatewaySession } from './harness.js'
-import { KnowledgePack } from './knowledge.js'
-import { indexPythonAutomation, saveCodeMap, scanSourceCli } from './code-index.js'
+import { indexPythonAutomation, scanSourceCli } from './code-index.js'
 
 const PROTOCOL_VERSION = '2024-11-05'
 
@@ -140,111 +139,6 @@ const TOOL_DEFINITIONS = [
     },
   },
   {
-    name: 'knowledge_catalog',
-    description: '检索 Knowledge Pack 轻量二级目录（默认返回已转正卡片，驯化态可传 include_drafts=true）',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        domain: { type: 'string' },
-        source_module: { type: 'string' },
-        role: { type: 'string' },
-        keyword: { type: 'string' },
-        include_drafts: { type: 'boolean' },
-      },
-    },
-  },
-  {
-    name: 'knowledge_query_references',
-    description: '检索已导入的命令参考表（Excel/CSV/Markdown/文本命令字与示例），支持中英文分词与标签加权',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        keywords: { type: 'array', items: { type: 'string' } },
-        topology_tags: { type: 'array', items: { type: 'string' } },
-        limit: { type: 'number' },
-      },
-    },
-  },
-  {
-    name: 'knowledge_get_card',
-    description: '按 card_id 读取完整原子能力卡内容',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string' },
-        allow_draft: { type: 'boolean' },
-      },
-      required: ['card_id'],
-    },
-  },
-  {
-    name: 'knowledge_save_draft',
-    description: '保存参数化能力卡草稿（强制过闸门 1 去敏脱壳校验与闸门 2 对偶清理绑定校验）',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card: { type: 'object' },
-        topology_id: { type: 'string', description: '用于反向检测硬编码 IP/盘符字面量的当前拓扑 ID' },
-      },
-      required: ['card'],
-    },
-  },
-  {
-    name: 'knowledge_promote_card',
-    description: '持真机试跑会话的真实 command_ids 将草稿能力卡盖戳转正为 verified（强制过闸门 3）',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string' },
-        session_id: { type: 'string' },
-        command_ids: { type: 'array', items: { type: 'string' } },
-        firmware_hint: { type: 'string' },
-        topology_id: { type: 'string' },
-      },
-      required: ['card_id', 'session_id', 'command_ids'],
-    },
-  },
-  {
-    name: 'knowledge_attest_card',
-    description: '对暂无法现场实测的草稿卡片进行测试专家人工签字背书（human_attested）',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        card_id: { type: 'string' },
-        attested_by: { type: 'string' },
-        reason: { type: 'string' },
-        firmware_hint: { type: 'string' },
-      },
-      required: ['card_id', 'attested_by', 'reason'],
-    },
-  },
-  {
-    name: 'knowledge_feedback_read',
-    description: '读取指定正式能力卡在无人值守跑批中记录的失配反馈日志',
-    inputSchema: {
-      type: 'object',
-      properties: { card_id: { type: 'string' } },
-      required: ['card_id'],
-    },
-  },
-  {
-    name: 'topology_save_adapter',
-    description: '校验语法与 adaptTopology 导出并原子保存确定性 Topo 转换器至 knowledge-pack/topo-adapters/<id>.mjs',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        id: { type: 'string', description: '适配器名称（小写字母、数字、点、连字符或下划线）' },
-        code: { type: 'string', description: 'ESM JavaScript 源码，须导出 adaptTopology(rawInput, context)' },
-      },
-      required: ['id', 'code'],
-    },
-  },
-  {
-    name: 'knowledge_lint',
-    description: '校验 Knowledge Pack 目录白名单洁净度以及 verified/attested 正式卡片防伪印章',
-    inputSchema: { type: 'object', properties: {} },
-  },
-  {
     name: 'code_index_python',
     description: '只读 AST 索引遗留 Python 自动化代码仓（零 import，提取类继承链、命令字符串与 Topo 解析器信号）',
     inputSchema: {
@@ -260,12 +154,11 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: 'code_scan_cli',
-    description: '只读扫描被测源码仓中的 CLI 注册宏与打桩点定义，可选持久化到 Knowledge Pack code-maps/',
+    description: '只读扫描被测源码仓中的 CLI 注册宏与打桩点定义',
     inputSchema: {
       type: 'object',
       properties: {
         root_dir: { type: 'string' },
-        save_map_name: { type: 'string' },
         max_files: { type: 'number' },
       },
       required: ['root_dir'],
@@ -273,15 +166,12 @@ const TOOL_DEFINITIONS = [
   },
 ]
 
-export class TrainerMcpServer {
-  constructor({ storePath, packDir, dataRoot } = {}) {
-    if (!packDir) throw new Error('TrainerMcpServer 需要指定 packDir（Knowledge Pack 目录）')
-    if (!dataRoot) throw new Error('TrainerMcpServer 需要指定 dataRoot（会话日志落盘目录）')
+export class VerificationMcpServer {
+  constructor({ storePath, dataRoot } = {}) {
+    if (!dataRoot) throw new Error('VerificationMcpServer 需要指定 dataRoot（会话日志落盘目录）')
     this.store = new TopologyStore(storePath)
-    this.pack = new KnowledgePack(packDir)
     this.dataRoot = path.resolve(dataRoot)
     this.sessions = new Map()
-    this.transcriptBySession = new Map()
   }
 
   async callGateway(sessionId, route, payload) {
@@ -328,18 +218,17 @@ export class TrainerMcpServer {
     if (name === 'session_start') {
       const resolved = await this.store.getResolved(args.topology_id)
       if (!resolved) throw new Error(`未找到拓扑：${args.topology_id}`)
-      const sessionId = `train-${new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}-${randomUUID().slice(0, 6)}`
-      const transcriptPath = path.join(this.dataRoot, 'trainer-sessions', sessionId, 'transcript.jsonl')
+      const sessionId = `mcp-${new Date().toISOString().replace(/[-:TZ.]/g, '').slice(0, 14)}-${randomUUID().slice(0, 6)}`
+      const transcriptPath = path.join(this.dataRoot, 'gateway-sessions', sessionId, 'transcript.jsonl')
       const gateway = await startGatewaySession({
         sessionId,
         resolvedTopology: resolved,
         transcriptPath,
         maxCalls: Number.isInteger(args.max_calls) && args.max_calls > 0 ? args.max_calls : 80,
         initialPhase: 'probe_readonly',
-        actorPhaseLabel: 'trainer',
+        actorPhaseLabel: 'mcp',
       })
       this.sessions.set(sessionId, { gateway, topologyId: args.topology_id, transcriptPath })
-      this.transcriptBySession.set(sessionId, transcriptPath)
       return {
         session_id: sessionId,
         topology_id: args.topology_id,
@@ -394,62 +283,6 @@ export class TrainerMcpServer {
     if (name === 'gateway_run_cleanups') {
       return await this.callGateway(args.session_id, '/run-cleanups', {})
     }
-    if (name === 'knowledge_catalog') {
-      return {
-        cards: await this.pack.queryCatalog({
-          domain: args.domain || '',
-          sourceModule: args.source_module || '',
-          role: args.role || '',
-          keyword: args.keyword || '',
-          includeDrafts: Boolean(args.include_drafts),
-        }),
-      }
-    }
-    if (name === 'knowledge_query_references') {
-      return await this.pack.queryCommandReferences({
-        keywords: Array.isArray(args.keywords) ? args.keywords : (args.keyword ? [args.keyword] : []),
-        topologyTags: Array.isArray(args.topology_tags) ? args.topology_tags : [],
-        limit: args.limit || 40,
-      })
-    }
-    if (name === 'knowledge_get_card') {
-      const card = await this.pack.getCard(args.card_id, { allowDraft: Boolean(args.allow_draft) })
-      if (!card) throw new Error(`未找到能力卡：${args.card_id}`)
-      return card
-    }
-    if (name === 'knowledge_save_draft') {
-      const topo = args.topology_id ? await this.store.get(args.topology_id) : null
-      return await this.pack.saveDraft(args.card, { topology: topo })
-    }
-    if (name === 'knowledge_promote_card') {
-      const transcriptPath = this.transcriptBySession.get(args.session_id)
-      if (!transcriptPath) throw new Error(`未找到会话「${args.session_id}」的真实 transcript 记录`)
-      const topo = args.topology_id ? await this.store.get(args.topology_id) : null
-      return await this.pack.promoteCard({
-        cardId: args.card_id,
-        transcriptPath,
-        commandIds: args.command_ids || [],
-        firmwareHint: args.firmware_hint || '',
-        topology: topo,
-      })
-    }
-    if (name === 'knowledge_attest_card') {
-      return await this.pack.attestCard({
-        cardId: args.card_id,
-        attestedBy: args.attested_by,
-        reason: args.reason,
-        firmwareHint: args.firmware_hint || '',
-      })
-    }
-    if (name === 'knowledge_feedback_read') {
-      return { card_id: args.card_id, entries: await this.pack.readFeedback(args.card_id) }
-    }
-    if (name === 'topology_save_adapter') {
-      return await this.pack.saveTopoAdapter({ id: args.id, code: args.code })
-    }
-    if (name === 'knowledge_lint') {
-      return await this.pack.lint()
-    }
     if (name === 'code_index_python') {
       return await indexPythonAutomation(args.root_dir, {
         query: args.query || '',
@@ -458,12 +291,7 @@ export class TrainerMcpServer {
       })
     }
     if (name === 'code_scan_cli') {
-      const scanned = await scanSourceCli(args.root_dir, { maxFiles: args.max_files || 500 })
-      let savedPath = ''
-      if (args.save_map_name) {
-        savedPath = await saveCodeMap(this.pack.root, args.save_map_name, scanned)
-      }
-      return { ...scanned, ...(savedPath ? { saved_path: savedPath } : {}) }
+      return scanSourceCli(args.root_dir, { maxFiles: args.max_files || 500 })
     }
     throw new Error(`未知 MCP 工具：${name}`)
   }

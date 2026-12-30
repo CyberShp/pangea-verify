@@ -1,12 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, readFile, stat } from 'node:fs/promises'
+import { mkdtemp, rm, readFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { generateKeyPairSync } from 'node:crypto'
 import ssh2 from 'ssh2'
 import { startGatewaySession } from '../src/harness.js'
-import { KnowledgePack } from '../src/knowledge.js'
 import { normalizeTopology, resolveTopologySecrets } from '../src/topology.js'
 
 const { Server } = ssh2
@@ -110,71 +109,6 @@ test('#15 failed registered cleanup remains failed in subsequent onlyPending tea
   assert.equal(second.steps[0].ok, false)
   assert.equal(second.steps[0].exit_code, 7)
   assert.equal(cleanupCalls, 1)
-})
-
-test('#19 attesting and promoting v2 draft publishes v2 content instead of re-publishing v1 and deleting draft', async t => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pv-audit19-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const pack = new KnowledgePack(root)
-
-  const v1Draft = await pack.saveDraft({
-    id: 'card.check.health',
-    title: 'Health Check v1',
-    domain: 'storage',
-    intent: 'verify storage health v1',
-    required_roles: ['controller'],
-    side_effect: 'readonly',
-    execute: [{ role: 'controller', kind: 'ssh', command: 'echo v1' }],
-    verify_effect: [{ role: 'controller', kind: 'ssh', command: 'echo verify-v1' }],
-  })
-  assert.equal(v1Draft.revision, 1)
-  const v1Attested = await pack.attestCard({
-    cardId: 'card.check.health',
-    attestedBy: 'engineer-a',
-    reason: 'approved v1',
-    expectedRevision: v1Draft.revision,
-    expectedContentSha256: v1Draft.content_sha256,
-  })
-  assert.equal(v1Attested.status, 'human_attested')
-  assert.equal(v1Attested.title, 'Health Check v1')
-
-  // Save revised v2 draft with same card ID
-  const v2Draft = await pack.saveDraft({
-    id: 'card.check.health',
-    title: 'Health Check v2 revised',
-    domain: 'storage',
-    intent: 'verify storage health v2',
-    required_roles: ['controller'],
-    side_effect: 'readonly',
-    execute: [{ role: 'controller', kind: 'ssh', command: 'echo v2' }],
-    verify_effect: [{ role: 'controller', kind: 'ssh', command: 'echo verify-v2' }],
-  })
-  assert.equal(v2Draft.revision, 2)
-
-  // Wrong revision must be rejected and leave v2 draft intact
-  await assert.rejects(
-    () => pack.attestCard({ cardId: 'card.check.health', attestedBy: 'engineer-b', reason: 'stale', expectedRevision: 1 }),
-    /修订号不匹配/,
-  )
-  await stat(path.join(root, 'cards', 'drafts', 'card.check.health.json'))
-
-  // Attesting v2 publishes v2 content and cleans draft
-  const v2Attested = await pack.attestCard({
-    cardId: 'card.check.health',
-    attestedBy: 'engineer-b',
-    reason: 'approved v2',
-    expectedRevision: v2Draft.revision,
-    expectedContentSha256: v2Draft.content_sha256,
-  })
-  assert.equal(v2Attested.status, 'human_attested')
-  assert.equal(v2Attested.title, 'Health Check v2 revised')
-  assert.equal(v2Attested.execute[0].command, 'echo v2')
-  assert.equal(v2Attested.revision, 2)
-
-  const formal = await pack.getCard('card.check.health', { allowDraft: false })
-  assert.equal(formal.title, 'Health Check v2 revised')
-  assert.equal(formal.execute[0].command, 'echo v2')
-  await assert.rejects(() => stat(path.join(root, 'cards', 'drafts', 'card.check.health.json')), { code: 'ENOENT' })
 })
 
 test('worker shutdown rejects new calls before registration while preserving host recovery', async t => {

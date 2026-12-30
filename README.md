@@ -1,6 +1,6 @@
 # pangea-verify
 
-Clean-room multi-node live verification harness and self-evolving test knowledge engine for PANGEA.
+Clean-room multi-node live verification harness for PANGEA.
 
 ## 精准学习与独立执行
 
@@ -20,7 +20,7 @@ node bin/cli.mjs learn-precision --project tests/fixtures/precision/automation -
 - 也可传 `--validation reference.json` 复用专家机采集的原工程对照。用 `tools/precision_capture.py` 加 `--project`、`--entry`、`--boundary`、`--vectors` 可独立采集。样本格式见测试目录，需包含每次发送和清理的回显。不能用新实现的输出填充对照。业务条件与解析异常分别比较，并对照实际请求、顺序和输出字段。
 - v2 的可执行附件要求本机受控回放。仅导入历史对照可生成阅读稿，不能代替新的差分测试。开发期间会改变拓扑顺序、角色、设备名和回显字段，并中断每笔写入。候选锁定后，第二个 OpenCode 会话只读原始资料，独立选择入口、发送点和动态路径，提供额外的输入和原始回显。该会话与作者可能使用同一模型。复核失败不向作者回传考题。
 - v2 在运行前解析动态索引、字典键和唯一字段选择，同一条记录的字段共用选择结果。每次写入由网关验证并先登记对应恢复动作，再执行命令，退出时倒序恢复。目标重复、选择不唯一、证据不足或复核有分歧会拒绝执行或发布相关操作。旧版操作保留本机兼容性，不能以旧报告发布新版操作。
-- `validation/` 保留依赖指纹、调用位置、对照报告和本地输入。CLI 产物仍属于本地草稿，不可直接复制到共享目录。由团队知识库在提交前检查待审副本，隐藏识别到的账号、密码和 IP。敏感内容涉及审核范围或可执行附件时拒发，需参数化后重新验证。其中 `SKILL.md` 和 `references/commands.md` 用于审查。只有对照通过才生成 `operation.json`。合成回显能检查迁移，无法替代真实设备证据。不会晋升为 verified 能力卡。
+- `validation/` 保留依赖指纹、调用位置、对照报告和本地输入。CLI 产物仍属于本地草稿，不可直接复制到共享目录。由团队知识库在提交前检查待审副本，隐藏识别到的账号、密码和 IP。敏感内容涉及审核范围或可执行附件时拒发，需参数化后重新验证。其中 `SKILL.md` 和 `references/commands.md` 用于审查。只有对照通过才生成 `operation.json`。合成回显能检查迁移，无法替代真实设备证据。
 
 消费端用已批准的操作摘要、当前 Topo、业务请求和一份处于只读初始状态的独占网关会话。主机负责预检、权限、资源独占及结束审计。写入前会登记恢复，收尾走同一网关。摘要应来自已审阅的可信版本。导出副本不会自动查询停用状态。
 
@@ -34,11 +34,9 @@ node bin/cli.mjs run-precision --operation operation.json --topo site.json --req
 
 - **Multi-Node Topology & Credential Vault** (`src/topology.js`, `src/credentials.js`): Arbitrary node graphs (`host`, `controller`, `switch`, `bmc`, `jump`), `jump_via` SSH bastion tunneling, encrypted secrets (`DPAPI` on Windows, `AES-256-GCM` on Linux/macOS), deterministic `topo-adapter` scripts, and strict separation between `protected` management plane and `test_resources` target whitelist.
 - **Phase-Gated Safety Harness** (`src/harness.js`, `src/safety-policy.js`, `src/transport-ssh.js`, `src/transport-http.js`): Enforces `preflight -> probe_readonly -> armed -> teardown_audit`. Mutating operations on whitelisted test resources are physically locked until `register-cleanup` is registered. Signs every SSH (`exec`, `bg`, `interactive` PTY) and controlled HTTPS REST action into an immutable `transcript.jsonl` ledger.
-- **Four-Gate Knowledge Pack Engine** (`src/knowledge.js`): Organizes reusable atomic `CapabilityCard`s behind a compact `catalog.json` index, enforcing de-binding literal checks, mandatory cleanup pairing, live transcript promotion proof, and read-only batch execution with mismatch feedback logging.
 - **Read-Only Code & Legacy Python Distiller** (`src/code-index.js`, `tools/py_ast_index.py`): Zero-dependency Python `ast` indexer (never imports or executes target code) plus source CLI/inject-point scanner for white-box command lookup.
-- **Dual-Mode Agent Drivers**:
-  - **Mode A (Interactive Trainer)**: Standard stdio MCP server (`src/mcp-server.js`, `pangea-verify mcp`) + trainer SOP (`skills/trainer/SKILL.md`) for chat-based topology onboarding, command distillation, live trial, and verified card promotion.
-  - **Mode B (Autonomous Batch Runner)**: ACP worker adapter (`src/runner-acp.js`) consuming read-only verified knowledge & code maps with single-worker repair continuation and Gate-4 feedback logging.
+- **Interactive verification** (`src/mcp-server.js`): The stdio MCP server provides topology, gateway session and read-only source indexing tools. For CLI-based verification see [the standalone guide](skills/live-test-expert/SKILL.md).
+- **Autonomous verification** (`src/runner-acp.js`): The ACP worker uses the current task inputs and gateway evidence. Failed validation can request a correction within the same session.
 
 ## Quick Verification
 
@@ -50,14 +48,14 @@ npm test
 ## CLI Usage
 
 ```bash
-# Start stdio MCP server for interactive training (DSH / OpenCode / CodeAgent)
-node bin/cli.mjs mcp --store ~/.pangea-verify/topologies.json --pack /path/to/knowledge-pack --data-root /path/to/runtime-data
+# Start stdio MCP server for interactive verification (DSH / OpenCode / CodeAgent)
+node bin/cli.mjs mcp --store ~/.pangea-verify/topologies.json --data-root /path/to/runtime-data
 
 # Read-only AST index of legacy Python automation
 node bin/cli.mjs index-py --root /path/to/legacy-auto --topo-only true
 
-# Scan target source CLI macros & inject points into Knowledge Pack code-maps
-node bin/cli.mjs index-cli --root /path/to/target-src --pack /path/to/knowledge-pack --name storage-core
+# Report target source CLI macros and injection points on stdout
+node bin/cli.mjs index-cli --root /path/to/target-src
 ```
 ### 恢复回显的发布条件
 

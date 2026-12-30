@@ -24,7 +24,7 @@ async function main() {
   const skillPkg = {
     name: 'live-test-expert',
     version: rootPkg.version,
-    description: 'Self-contained dual-mode live verification and self-evolving test expert Skill (powered by pangea-verify)',
+    description: 'Self-contained multi-node live verification Skill (powered by pangea-verify)',
     type: 'module',
     main: './src/index.js',
     bin: { 'live-test-expert': './bin/cli.mjs' },

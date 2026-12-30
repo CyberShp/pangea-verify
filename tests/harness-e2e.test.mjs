@@ -525,10 +525,7 @@ test('VerificationHarness runs parallel Stage-0 snapshot preflight, single-exec 
           },
         },
       },
-      knowledgeCatalog: {
-        cards: [{ id: 'setup.nas.share' }],
-        command_references: { matched_entries: [{ command: 'pgd show' }] },
-      },
+      knowledgeCatalog: { cards: [{ id: 'obsolete-card' }] },
     })
     assert.match(promptSample, /--items-file/)
     assert.match(promptSample, /preflight\.snapshots/)
@@ -536,8 +533,8 @@ test('VerificationHarness runs parallel Stage-0 snapshot preflight, single-exec 
     assert.match(promptSample, /192\.168\.100\.11/)
     assert.match(promptSample, /ens2f0/)
     assert.match(promptSample, /pgd=\/OSM\/bin\/pgd/)
-    assert.match(promptSample, /setup\.nas\.share/)
-    assert.match(promptSample, /乐观直达执行纪律/)
+    assert.doesNotMatch(promptSample, /obsolete-card|knowledge_catalog|Knowledge Pack/)
+    assert.match(promptSample, /register-cleanup/)
 
     const store = new TopologyStore(path.join(tempDir, 'topos.json'), { platform: 'linux' })
     await store.save({

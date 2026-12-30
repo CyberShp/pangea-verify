@@ -8,11 +8,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import ssh2 from 'ssh2'
 import {
-  KnowledgePack,
   TopologyStore,
   VerificationHarness,
   createAcpWorkerAdapter,
   runAutonomousVerification,
+  validateVerificationResult,
 } from '../src/index.js'
 
 const { Server: SshServer } = ssh2
@@ -102,9 +102,27 @@ function createMcpClient(args) {
   }
 }
 
-test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> promotes verified card -> ACP runner executes on brand-new topo with repair & Gate-4 feedback', async () => {
+test('ACP returns only the validated result even if a worker writes legacy feedback', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'pv-acp-output-'))
+  t.after(() => rm(dir, { recursive: true, force: true }))
+  const adapter = createAcpWorkerAdapter({
+    launchSession: ({ outputPath }) => ({
+      result: writeFile(outputPath, JSON.stringify({
+        items: [{ target_key: 'case-1', verdict: 'blocked' }],
+        card_feedback: [{ card_id: 'obsolete-card', error_summary: 'ignore' }],
+      })),
+    }),
+  })
+  const result = await adapter({
+    outputPath: path.join(dir, 'result.json'),
+    validateOutput: validateVerificationResult,
+  })
+  assert.deepEqual(Object.keys(result).sort(), ['items', 'summary'])
+  assert.equal(result.items[0].verdict, 'blocked')
+})
+
+test('MCP indexes source and adapts XML topology, then ACP verifies a fresh topology and repairs evidence', async () => {
   const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-phase2-e2e-'))
-  const packDir = path.join(tempDir, 'knowledge-pack')
   const storePath = path.join(tempDir, 'topos.json')
   const dataRoot = path.join(tempDir, 'runtime-data')
 
@@ -137,8 +155,7 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
     const rawTopoXmlPath = path.join(tempDir, 'lab-a-topo.xml')
     await writeFile(rawTopoXmlPath, `<topo id="lab-a" host_ip="127.0.0.1" host_port="${labA.port}" mgmt_nic="eth0" data_nic="ens4f0"/>`, 'utf8')
 
-    const adapterPath = path.join(packDir, 'topo-adapters', 'xml-lab-adapter.mjs')
-    await mkdir(path.dirname(adapterPath), { recursive: true })
+    const adapterPath = path.join(tempDir, 'xml-lab-adapter.mjs')
     await writeFile(adapterPath, [
       'export function adaptTopology(raw) {',
       '  const attr = name => (new RegExp(`${name}="([^"]+)"`).exec(raw) || [])[1]',
@@ -157,22 +174,34 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
       '}',
     ].join('\n'), 'utf8')
 
-    // 2. Trainer mode over real stdio MCP server
-    const mcp = createMcpClient(['mcp', '--store', storePath, '--pack', packDir, '--data-root', dataRoot])
+    // 2. Exercise the stdio MCP server without a separate source of reference data
+    const mcp = createMcpClient(['mcp', '--store', storePath, '--data-root', dataRoot])
     try {
       const initRes = await mcp.rpc('initialize', {})
       assert.equal(initRes.result.serverInfo.name, 'pangea-verify')
 
       const toolsRes = await mcp.rpc('tools/list', {})
-      assert.ok(toolsRes.result.tools.length >= 15)
+      const tools = toolsRes.result.tools
+      assert.deepEqual(tools.map(tool => tool.name).sort(), [
+        'code_index_python', 'code_scan_cli', 'gateway_exec', 'gateway_http', 'gateway_interactive',
+        'gateway_register_cleanup', 'gateway_run_cleanups', 'session_close', 'session_start',
+        'session_status', 'topology_adapt', 'topology_get', 'topology_list',
+      ])
+      assert.deepEqual(Object.keys(tools.find(tool => tool.name === 'code_scan_cli').inputSchema.properties).sort(),
+        ['max_files', 'root_dir'])
+      const retired = await mcp.callTool('knowledge_catalog')
+      assert.equal(retired.isError, true)
+      assert.match(retired.data.error, /未知 MCP 工具/)
 
       const pyIdx = await mcp.callTool('code_index_python', { root_dir: legacyPyDir, topo_only: true })
       assert.equal(pyIdx.isError, false)
       assert.equal(pyIdx.data.matched_files, 1)
 
-      const cliScan = await mcp.callTool('code_scan_cli', { root_dir: targetSrcDir, save_map_name: 'storage-core' })
+      const cliScan = await mcp.callTool('code_scan_cli', { root_dir: targetSrcDir })
       assert.equal(cliScan.isError, false)
       assert.equal(cliScan.data.total_entries, 1)
+      assert.equal(cliScan.data.modules['src/multipath'][0].command, 'mp show paths')
+      assert.equal(Object.hasOwn(cliScan.data, 'saved_path'), false)
 
       const adapted = await mcp.callTool('topology_adapt', {
         adapter_path: adapterPath,
@@ -181,25 +210,6 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
       })
       assert.equal(adapted.isError, false)
       assert.equal(adapted.data.saved, true)
-
-      // Save parameterized draft card
-      const draft = await mcp.callTool('knowledge_save_draft', {
-        topology_id: 'lab-a',
-        card: {
-          id: 'mp.port.flap',
-          title: '多路径业务口闪断',
-          domain: 'multipath',
-          intent: '拉低主机业务数据口触发路径切换并恢复',
-          source_modules: ['src/multipath'],
-          required_roles: ['host'],
-          side_effect: 'mutating',
-          precheck: 'ip -br link show ${node.host.data_nics[0]}',
-          execute: 'ip link set ${node.host.data_nics[0]} down',
-          verify_effect: 'ip -br link show ${node.host.data_nics[0]}',
-          cleanup: 'ip link set ${node.host.data_nics[0]} up',
-        },
-      })
-      assert.equal(draft.isError, false)
 
       // Live trial on Lab A through phase-gated MCP gateway
       const started = await mcp.callTool('session_start', { topology_id: 'lab-a' })
@@ -226,16 +236,11 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
       assert.equal(cleaned.isError, false)
       const cleanupCmdId = cleaned.data.steps[0].command_id
 
-      // Promote draft -> verified using authentic transcript command_ids
-      const promoted = await mcp.callTool('knowledge_promote_card', {
-        card_id: 'mp.port.flap',
-        session_id: sessionId,
-        command_ids: [preCmd.data.command_id, execCmd.data.command_id, cleanupCmdId],
-        firmware_hint: 'OS-5.0',
-        topology_id: 'lab-a',
-      })
-      assert.equal(promoted.isError, false)
-      assert.equal(promoted.data.status, 'verified')
+      const audit = await readFile(started.data.transcript_path, 'utf8')
+      const commands = audit.trim().split('\n').map(line => JSON.parse(line).command_id)
+      for (const id of [preCmd.data.command_id, execCmd.data.command_id, cleanupCmdId]) {
+        assert.ok(id && commands.includes(id))
+      }
 
       const closed = await mcp.callTool('session_close', { session_id: sessionId })
       assert.equal(closed.isError, false)
@@ -301,11 +306,6 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
                 observed_behavior: 'ens9f1 闪断后多路径切换正常',
                 cleanup_verified: true,
               }],
-              card_feedback: [{
-                card_id: 'mp.port.flap',
-                command_id: execOut.command_id,
-                error_summary: 'OS-6.0 requires extra 2s settle delay',
-              }],
             }), 'utf8')
           },
           dispose: async () => {},
@@ -313,14 +313,13 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
       },
     })
 
-    const { record, recorded_feedback } = await runAutonomousVerification({
+    const result = await runAutonomousVerification({
       harness,
-      packDir,
       workerAdapter,
-      firmwareHint: 'OS-6.0',
       taskInput: {
         dataRoot,
         topology_id: 'lab-b-fresh',
+        knowledge_catalog: { cards: [{ id: 'obsolete-card' }] },
         targets: [{
           target_key: 'CASE-MP-01',
           title: '多路径闪断容错核验',
@@ -329,21 +328,14 @@ test('Full Phase-2 lifecycle: MCP trainer distills legacy Python + XML topo -> p
       },
     })
 
+    assert.deepEqual(Object.keys(result), ['record'])
+    const { record } = result
     assert.equal(record.status, 'completed')
     assert.equal(record.max_gateway_calls, null)
     assert.equal(repairTurnCount, 1)
     assert.equal(record.draft_verdicts[0].verdict, 'excluded')
-    // Verify ACP worker automatically received the promoted card AND white-box CLI hints from code-maps
-    assert.equal(seenInputJson.knowledge_catalog.cards.length, 1)
-    assert.equal(seenInputJson.knowledge_catalog.cards[0].id, 'mp.port.flap')
-    assert.equal(seenInputJson.knowledge_catalog.code_cli_hints.length, 1)
-    assert.equal(seenInputJson.knowledge_catalog.code_cli_hints[0].command, 'mp show paths')
-    // Verify Gate-4 feedback was recorded without mutating verified card
-    assert.equal(recorded_feedback.length, 1)
-    const pack = new KnowledgePack(packDir)
-    const fb = await pack.readFeedback('mp.port.flap')
-    assert.equal(fb.length, 1)
-    assert.match(fb[0].error_summary, /settle delay/)
+    assert.equal(Object.hasOwn(seenInputJson, 'knowledge_catalog'), false)
+    assert.deepEqual(seenInputJson.targets[0].source_evidence, ['repo:src/multipath/switchover.c:88'])
   } finally {
     await Promise.all([labA.close(), labB.close()])
     await rm(tempDir, { recursive: true, force: true })

@@ -5,8 +5,6 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import {
   indexPythonAutomation,
-  lookupCodeCliHints,
-  saveCodeMap,
   scanSourceCli,
 } from '../src/index.js'
 
@@ -78,7 +76,6 @@ test('scanSourceCli extracts CLI macros and inject points and maps them by sourc
   const tempDir = await mkdtemp(path.join(tmpdir(), 'pv-cli-scan-'))
   try {
     const srcRoot = path.join(tempDir, 'target_repo')
-    const packDir = path.join(tempDir, 'knowledge-pack')
     await mkdir(path.join(srcRoot, 'src', 'raid'), { recursive: true })
     await mkdir(path.join(srcRoot, 'src', 'iscsi'), { recursive: true })
 
@@ -93,14 +90,13 @@ test('scanSourceCli extracts CLI macros and inject points and maps them by sourc
 
     const scanned = await scanSourceCli(srcRoot)
     assert.equal(scanned.total_entries, 3)
-    await saveCodeMap(packDir, 'target-storage', scanned)
 
-    const raidHints = await lookupCodeCliHints(packDir, ['repoA:src/raid/rebuild.c:142'])
+    const raidHints = scanned.modules['src/raid']
     assert.equal(raidHints.length, 2)
     assert.ok(raidHints.some(h => h.command === 'raid show rebuild' && h.kind === 'c_cli_macro'))
     assert.ok(raidHints.some(h => h.command === 'INJ_RAID_META_IO_ERR' && h.kind === 'c_inject_point'))
 
-    const iscsiHints = await lookupCodeCliHints(packDir, ['src/iscsi/conn.c'])
+    const iscsiHints = scanned.modules['src/iscsi']
     assert.equal(iscsiHints.length, 1)
     assert.equal(iscsiHints[0].command, 'iscsi session list')
   } finally {

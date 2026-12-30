@@ -1,6 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, readFile, readdir, rename, writeFile } from 'node:fs/promises'
-import { randomUUID } from 'node:crypto'
+import { readFile, readdir } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -174,55 +173,4 @@ export async function scanSourceCli(rootDir, {
     total_entries: totalEntries,
     modules,
   }
-}
-
-export async function saveCodeMap(packDir, mapName, data) {
-  const safeName = String(mapName || '').trim().replace(/[^A-Za-z0-9._-]/g, '_')
-  if (!safeName) throw new Error('mapName 不能为空')
-  const target = path.join(path.resolve(packDir), 'code-maps', `${safeName}.json`)
-  await mkdir(path.dirname(target), { recursive: true })
-  const tmp = `${target}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`
-  await writeFile(tmp, `${JSON.stringify(data, null, 2)}\n`, 'utf8')
-  await rename(tmp, target)
-  return target
-}
-
-export async function lookupCodeCliHints(packDir, sourcePaths = []) {
-  if (!packDir) return []
-  const mapsDir = path.join(path.resolve(packDir), 'code-maps')
-  let entries
-  try {
-    entries = await readdir(mapsDir, { withFileTypes: true })
-  } catch (error) {
-    if (error?.code === 'ENOENT') return []
-    throw error
-  }
-
-  const normalizedTargets = (Array.isArray(sourcePaths) ? sourcePaths : [])
-    .map(p => String(p || '').replaceAll('\\', '/').replace(/^[^:]+:/, '').replace(/:\d+$/, '').trim())
-    .filter(Boolean)
-
-  const hits = []
-  for (const entry of entries) {
-    if (!entry.isFile() || !entry.name.endsWith('.json')) continue
-    let parsed
-    try {
-      parsed = JSON.parse(await readFile(path.join(mapsDir, entry.name), 'utf8'))
-    } catch {
-      continue
-    }
-    if (!parsed?.modules || typeof parsed.modules !== 'object') continue
-    for (const [modDir, items] of Object.entries(parsed.modules)) {
-      if (!Array.isArray(items)) continue
-      const matched = normalizedTargets.length === 0 || normalizedTargets.some(target =>
-        target.startsWith(`${modDir}/`) || target === modDir || modDir.startsWith(`${path.posix.dirname(target)}`),
-      )
-      if (matched) {
-        for (const item of items) {
-          hits.push({ map: entry.name.replace(/\.json$/, ''), module: modDir, ...item })
-        }
-      }
-    }
-  }
-  return hits.slice(0, 60)
 }

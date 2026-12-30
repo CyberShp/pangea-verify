@@ -1,12 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { deflateRawSync } from 'node:zlib'
-import { mkdtemp, rm } from 'node:fs/promises'
-import os from 'node:os'
-import path from 'node:path'
 import {
-  KnowledgePack,
-  buildBatchKnowledgeContext,
   parseDelimitedTable,
   parseSpreadsheetInput,
   parseXlsxBuffer,
@@ -132,117 +127,7 @@ test('parseXlsxBuffer, parseDelimitedTable, and parseSpreadsheetInput handle mul
   assert.throws(() => parseSpreadsheetInput({ buffer: ole2, filename: 'legacy.xls' }), /旧版二进制 \.xls/)
 })
 
-test('KnowledgePack stores scoped CapabilityCards and CommandReferences verbatim by default with opt-in IP redaction, lint, and bounded batch retrieval', async t => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pangea-verify-ref-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const pack = new KnowledgePack(root)
-
-  // Internal lab test commands with password arguments and literal IPs are imported verbatim by default
-  const labRef = await pack.saveCommandReference({
-    id: 'lab-cifs-ops',
-    title: '内部测试含认证参数命令表',
-    entries: [
-      { scenario: 'SMB 挂载', command: 'mount -t cifs //192.168.10.20/share /mnt/test -o username=tester,password=LabPass123' },
-      { scenario: '磁盘示例', command: 'dd if=/dev/zero of=/dev/sda bs=1M count=1' },
-    ],
-  })
-  assert.equal(labRef.entry_count, 2)
-  assert.equal(labRef.entries[0].command, 'mount -t cifs //192.168.10.20/share /mnt/test -o username=tester,password=LabPass123')
-  assert.ok(labRef.warnings?.some(w => w.includes('系统首盘')))
-  await pack.deleteCommandReference('lab-cifs-ops')
-
-  // Valid command reference with literal IP -> auto-redacted to <IP_PLACEHOLDER> + warning recorded
-  const savedRef = await pack.saveCommandReference({
-    id: 'nas-sim-ops',
-    title: '阵列间文件存储模拟操作表',
-    source_filename: 'nas-ops.xlsx',
-    topology_tags: ['array-to-array-file', 'sim-nas'],
-    environment_scope: '双阵列文件存储且对端部署模拟 NAS 工具',
-    entries: [
-      {
-        row_index: 2,
-        sheet: '文件存储',
-        scenario: '创建共享导出',
-        command: 'sim_nas_tool --server 192.168.50.21 --export /fs1',
-        target_hint: 'host',
-        expected: 'export ready',
-        extra: { 负责人: '测试组A' },
-      },
-      {
-        row_index: 3,
-        sheet: '文件存储',
-        scenario: '检查进程健康',
-        command: 'diag_cli status --module nas',
-        target_hint: 'array',
-        expected: 'healthy',
-      },
-    ],
-  }, { sanitizeIps: true })
-
-  assert.equal(savedRef.entry_count, 2)
-  assert.equal(savedRef.entries[0].command, 'sim_nas_tool --server <IP_PLACEHOLDER> --export /fs1')
-  assert.ok(savedRef.warnings?.some(w => w.includes('<IP_PLACEHOLDER>')))
-  assert.equal(savedRef.entries[0].extra['负责人'], '测试组A')
-
-  // Scoped CapabilityCard preserves topology_tags and environment_scope
-  const draft = await pack.saveDraft({
-    id: 'nas.sim.export_check',
-    title: '模拟 NAS 共享导出检查',
-    domain: 'storage',
-    intent: '检查双阵列文件存储共享导出状态',
-    required_roles: ['controller'],
-    side_effect: 'readonly',
-    topology_tags: ['array-to-array-file'],
-    environment_scope: '仅适用于阵列间文件存储环境',
-    execute: ['diag_cli status --module nas'],
-    verify_effect: ['diag_cli status --module nas'],
-  })
-  await pack.attestCard({
-    cardId: draft.id,
-    attestedBy: 'qa-lead',
-    reason: '特定组网已人工确认',
-    expectedRevision: draft.revision,
-    expectedContentSha256: draft.content_sha256,
-  })
-
-  const lint = await pack.lint()
-  assert.equal(lint.ok, true, lint.errors.join('; '))
-
-  const catalog = await pack.readCatalog({ includeDrafts: false })
-  assert.equal(catalog.cards.length, 1)
-  assert.deepEqual(catalog.cards[0].topology_tags, ['array-to-array-file'])
-  assert.equal(catalog.cards[0].environment_scope, '仅适用于阵列间文件存储环境')
-  assert.equal(catalog.references.length, 1)
-  assert.equal(catalog.references[0].id, 'nas-sim-ops')
-
-  const batchCtx = await buildBatchKnowledgeContext({
-    packDir: root,
-    targets: [{ target_key: 'R-NAS-1', title: '文件存储共享导出异常' }],
-    topology: {
-      nodes: { array: { id: 'array', role: 'controller' } },
-      vars: { topology_tags: 'array-to-array-file' },
-    },
-    environmentHints: { service_topology: '双阵列文件存储 sim-nas' },
-  })
-  assert.equal(batchCtx.cards.length, 1)
-  assert.match(batchCtx.applicability_policy, /not_applicable/)
-  assert.match(batchCtx.applicability_policy, /card_feedback/)
-  assert.match(batchCtx.applicability_policy, /register-cleanup.*--cmd-file/)
-  assert.doesNotMatch(batchCtx.applicability_policy, /执行前须先以只读命令核对/)
-  assert.equal(batchCtx.command_references.sheets.length, 1)
-  assert.equal(batchCtx.command_references.matched_entries.length, 2)
-  assert.equal(batchCtx.command_references.matched_entries[0].scenario, '创建共享导出')
-
-  const del = await pack.deleteCommandReference('nas-sim-ops')
-  assert.equal(del.deleted, true)
-  assert.equal((await pack.readCatalog()).references.length, 0)
-})
-
-test('schema-free command import handles banner/merged-cell xlsx, headerless CSV, Markdown/text files, 命令字 inference, and unspaced Chinese retrieval', async t => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pv-schemafree-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const pack = new KnowledgePack(root)
-
+test('command imports handle banner/merged-cell xlsx, headerless CSV and Markdown/text files', () => {
   // 1. .xlsx with Row 1 title banner + Row 2 headers ("模块", "命令字", "参数", "示例") + merged cell A3:A4
   const bannerSheetXml = [
     '<?xml version="1.0" encoding="UTF-8"?>',
@@ -281,38 +166,12 @@ test('schema-free command import handles banner/merged-cell xlsx, headerless CSV
   assert.equal(parsedBanner.sheets[0].rows.length, 2)
   assert.equal(parsedBanner.sheets[0].rows[1].values['所属模块'], '端口链路')
 
-  // Save rows via extra (without pre-mapped command/scenario) -> inferReferenceFieldsFromRow extracts command & scenario!
-  const savedBannerRef = await pack.saveCommandReference({
-    id: 'port-cmd-dict',
-    title: '端口诊断字典',
-    entries: parsedBanner.sheets[0].rows.map(r => ({
-      row_index: r.row_index,
-      sheet: r.sheet,
-      extra: r.values,
-    })),
-  })
-  assert.equal(savedBannerRef.entries[0].command, 'port_diag show --slot 1 --port 0')
-  assert.equal(savedBannerRef.entries[0].scenario, '端口链路')
-  assert.equal(savedBannerRef.entries[1].command, 'link_flap_ctl --bounce --count 3')
-  assert.equal(savedBannerRef.entries[1].scenario, '端口链路')
-
   // 2. Headerless CSV where Row 1 already contains CLI command
   const headerlessCsv = parseSpreadsheetInput({
     filename: 'raw-cmds.csv',
     text: '查询会话状态,iscsiadm -m session -P 3\n扫描多路径设备,multipath -ll\n',
   })
   assert.equal(headerlessCsv.sheets[0].rows.length, 2)
-  const savedRawRef = await pack.saveCommandReference({
-    id: 'raw-host-cmds',
-    title: '主机侧无表头命令清单',
-    entries: headerlessCsv.sheets[0].rows.map(r => ({
-      row_index: r.row_index,
-      sheet: r.sheet,
-      extra: r.values,
-    })),
-  })
-  assert.equal(savedRawRef.entries[0].command, 'iscsiadm -m session -P 3')
-  assert.equal(savedRawRef.entries[0].scenario, '查询会话状态')
 
   // 3. Markdown pipe table & freeform .txt/.sh command notes
   const mdParsed = parseSpreadsheetInput({
@@ -341,85 +200,4 @@ test('schema-free command import handles banner/merged-cell xlsx, headerless CSV
   assert.equal(txtParsed.sheets[0].rows.length, 2)
   assert.equal(txtParsed.sheets[0].rows[0].values['操作命令'], 'array_cli show logical_port')
   assert.equal(txtParsed.sheets[0].rows[1].values['操作命令'], 'fault_adm clear_all')
-
-  // 4. Unspaced Chinese phrase retrieval matches Chinese command entries
-  const cjkQuery = await pack.queryCommandReferences({
-    keywords: ['控制器端口链路闪断后主机会话恢复验证'],
-    limit: 10,
-  })
-  assert.equal(cjkQuery.matched_entries.length >= 2, true)
-  assert.equal(cjkQuery.matched_entries[0].ref_id, 'port-cmd-dict')
 })
-
-test('KnowledgePack manuals/ overrides builtin presetProfiles by id, activates via always_on/detectedTools/keywords, and passes lint', async t => {
-  const root = await mkdtemp(path.join(os.tmpdir(), 'pv-manuals-'))
-  t.after(() => rm(root, { recursive: true, force: true }))
-  const pack = new KnowledgePack(root)
-
-  const builtinPresets = [
-    {
-      id: 'cli-interactive-base',
-      title: '内置交互 CLI 规范',
-      always_on: true,
-      summary: '内置默认摘要',
-      conventions: ['支持通过包装器单行发送命令'],
-    },
-    {
-      id: 'nic-card-tool',
-      title: '智能网卡诊断工具规范',
-      trigger_tools: ['nic_diag_v3', 'nic_diag_v2'],
-      summary: '按型号选用对应版本工具',
-      conventions: ['新卡使用 nic_diag_v3，旧卡使用 nic_diag_v2'],
-    },
-    {
-      id: 'unused-domain-tool',
-      title: '未命中工具规范',
-      trigger_tools: ['rare_tool_xyz'],
-      summary: '仅当探测到 rare_tool_xyz 时注入',
-      conventions: ['不应在未探测到时污染上下文'],
-    },
-  ]
-
-  // Local manual overrides builtin cli-interactive-base by id
-  await pack.saveManual({
-    id: 'cli-interactive-base',
-    title: '现场覆盖交互 CLI 规范',
-    always_on: true,
-    summary: '内网现场自定义摘要',
-    conventions: ['优先使用 wrapper --attach=*21 --cmd="..."'],
-    examples: ['wrapper --attach=*21 --cmd="dev show"'],
-  })
-
-  const lint = await pack.lint()
-  assert.equal(lint.ok, true, lint.errors.join('; '))
-  assert.equal((await pack.readManuals()).length, 1)
-
-  const ctx = await buildBatchKnowledgeContext({
-    packDir: root,
-    targets: [{ target_key: 'R-1', title: '网卡链路闪断验证' }],
-    presetProfiles: builtinPresets,
-    detectedTools: ['nic_diag_v3'],
-  })
-  assert.equal(ctx.domain_presets.length, 2)
-  const overridden = ctx.domain_presets.find(p => p.id === 'cli-interactive-base')
-  assert.equal(overridden.source, 'knowledge_pack')
-  assert.equal(overridden.summary, '内网现场自定义摘要')
-  const toolTriggered = ctx.domain_presets.find(p => p.id === 'nic-card-tool')
-  assert.equal(toolTriggered.source, 'builtin')
-  assert.equal(ctx.domain_presets.some(p => p.id === 'unused-domain-tool'), false)
-
-  // Works even without packDir when presetProfiles are provided
-  const presetOnlyCtx = await buildBatchKnowledgeContext({
-    packDir: '',
-    targets: [{ target_key: 'R-2', title: '通用核验' }],
-    presetProfiles: builtinPresets,
-    detectedTools: [],
-  })
-  assert.equal(presetOnlyCtx.domain_presets.length, 1)
-  assert.equal(presetOnlyCtx.domain_presets[0].id, 'cli-interactive-base')
-
-  const del = await pack.deleteManual('cli-interactive-base')
-  assert.equal(del.deleted, true)
-  assert.equal((await pack.readManuals()).length, 0)
-})
-

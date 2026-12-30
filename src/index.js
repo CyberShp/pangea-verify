@@ -42,21 +42,6 @@ export {
 } from './harness.js'
 
 export {
-  KnowledgePack,
-  checkCardDeBinding,
-  computeCardFingerprint,
-  exportLocalContributionBundle,
-  extractCardDraftFromTranscript,
-  extractReferenceSearchTerms,
-  mergeKnowledgeLayers,
-  resolveLayerConflict,
-  validateCapabilityCard,
-  validateCommandReference,
-  validateDomainManual,
-  validateFormalCardStamp,
-} from './knowledge.js'
-
-export {
   looksLikeCliCell,
   parseDelimitedTable,
   parseFreeformCommandText,
@@ -72,18 +57,15 @@ export {
 
 export {
   indexPythonAutomation,
-  lookupCodeCliHints,
-  saveCodeMap,
   scanSourceCli,
 } from './code-index.js'
 
 export {
-  buildBatchKnowledgeContext,
   createAcpWorkerAdapter,
   runAutonomousVerification,
 } from './runner-acp.js'
 
 export {
-  TrainerMcpServer,
+  VerificationMcpServer,
   serveMcpStdio,
 } from './mcp-server.js'
