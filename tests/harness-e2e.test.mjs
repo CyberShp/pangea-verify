@@ -571,3 +571,62 @@ test('VerificationHarness runs parallel Stage-0 snapshot preflight, single-exec 
     await rm(tempDir, { recursive: true, force: true })
   }
 })
+
+test('SshTransport.interactive supports (?i)/(?ims) expect patterns and rejects unsupported inline flags', async () => {
+  const { SshTransport, compileExpectRegex } = await import('../src/transport-ssh.js')
+
+  assert.equal(compileExpectRegex('(?i)ready').test('READY'), true)
+  assert.equal(compileExpectRegex('(?im)^status:\\s+ok$').test('header\nSTATUS: OK\nfooter'), true)
+  assert.equal(compileExpectRegex('(?ims)^start.*end$').test('START\nmid\nEND'), true)
+  assert.throws(() => compileExpectRegex('(?x)abc'), /不支持的内联修饰符/)
+  assert.throws(() => compileExpectRegex('(?i)'), /不能为空/)
+
+  const hostKey = generateTestHostKey()
+  const server = new SshServer({ hostKeys: [hostKey] }, client => {
+    client.on('authentication', ctx => ctx.accept())
+    client.on('ready', () => {
+      client.on('session', accept => {
+        const session = accept()
+        session.on('pty', open => open())
+        session.on('shell', open => {
+          const stream = open()
+          stream.write('Welcome\nPROMPT> ')
+          stream.on('data', chunk => {
+            if (chunk.toString('utf8').includes('check')) {
+              stream.write('STATUS: OK\nLINE2: DONE\n')
+            }
+          })
+        })
+      })
+    })
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  let transport
+  try {
+    const port = server.address().port
+    transport = new SshTransport({
+      nodes: {
+        node_a: {
+          id: 'node_a',
+          ssh: { ip: '127.0.0.1', port, username: 'tester', auth_kind: 'password', password: 'p' },
+        },
+      },
+    })
+    const okRes = await transport.interactive('node_a', [
+      { expect: '(?i)prompt>', timeout_seconds: 5 },
+      { send: 'check', expect: '(?ims)^status:\\s+ok.*done$', timeout_seconds: 5 },
+    ])
+    assert.equal(okRes.success, true, okRes.error)
+    assert.match(okRes.stdout, /LINE2: DONE/)
+
+    const badRes = await transport.interactive('node_a', [
+      { expect: '(?x)unsupported', timeout_seconds: 5 },
+    ])
+    assert.equal(badRes.success, false)
+    assert.match(badRes.error, /不支持的内联修饰符/)
+  } finally {
+    await transport?.closeAll()
+    await new Promise(resolve => server.close(resolve))
+  }
+})
+

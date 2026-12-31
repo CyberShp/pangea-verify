@@ -22,6 +22,23 @@ function stripAnsi(value) {
   return value.replace(/[\u001b\u009b][[\]()#;?]*(?:(?:(?:[a-zA-Z\d]*(?:;[-a-zA-Z\d/#&.:=?%@~_]+)*)?\u0007)|(?:(?:\d{1,4}(?:[;:]\d{0,4})*)?[\dA-PR-TZcf-nq-uy=><~]))/g, '')
 }
 
+export function compileExpectRegex(raw) {
+  let source = String(raw)
+  const flags = new Set(['m'])
+  while (true) {
+    const match = /^\(\?([ims]+)\)/.exec(source)
+    if (!match) break
+    for (const ch of match[1]) flags.add(ch)
+    source = source.slice(match[0].length)
+  }
+  const unsupported = /^\(\?[a-zA-Z-]+\)/.exec(source)
+  if (unsupported) {
+    throw new SyntaxError(`interactive expect 不支持的内联修饰符：${unsupported[0]}（仅支持前缀 (?i)/(?m)/(?s)）`)
+  }
+  if (!source) throw new SyntaxError('interactive expect 模式不能为空')
+  return new RegExp(source, [...flags].join(''))
+}
+
 function buildAuthConfig(sshEndpoint) {
   const config = {
     username: sshEndpoint.username,
@@ -343,7 +360,7 @@ export class SshTransport {
 
         try {
           for (const exchange of exchanges || []) {
-            const pattern = new RegExp(exchange.expect, 'm')
+            const pattern = compileExpectRegex(exchange.expect)
             const offset = transcript.length
             const waitPromise = new Promise((resolveExchange, rejectExchange) => {
               const timer = setTimeout(() => {
